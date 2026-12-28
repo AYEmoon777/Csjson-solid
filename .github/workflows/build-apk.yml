@@ -1,0 +1,1376 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'APK 构建类型 (默认 release；未配置 Secrets 时自动用持久化签名证书签名)'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      publish_release:
+        description: '构建完成后自动发布 GitHub Release（含更新日志与 Commit）'
+        required: false
+        default: true
+        type: boolean
+      release_notes:
+        description: '可选：附加在自动更新日志顶部的说明'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          packages: ''
+
+      - name: Install Android SDK 34 & Build Tools
+        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Install project dependencies
+        run: |
+          if [ ! -f package.json ]; then
+            echo "Error: package.json not found. This workflow builds the web app APK and must run in the main app repository."
+            exit 1
+          fi
+          npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build web assets (Vite)
+        env:
+          VITE_API_BASE_URL: ${{ vars.API_BASE_URL }}
+          VITE_GITHUB_CLIENT_ID: ${{ vars.GITHUB_CLIENT_ID }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          VITE_APP_GITHUB_REPO: ${{ github.repository }}
+        run: |
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
+          APP_VERSION_CODE=$((1000 + RUN_NUM))
+          if echo "${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]'; then
+            APP_VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            APP_VERSION_NAME="1.0.${RUN_NUM}"
+          fi
+          export VITE_APP_VERSION="$APP_VERSION_NAME"
+          export VITE_APP_VERSION_CODE="$APP_VERSION_CODE"
+          echo "Injecting app update metadata: version=${VITE_APP_VERSION}, versionCode=${VITE_APP_VERSION_CODE}, repo=${VITE_APP_GITHUB_REPO}"
+          npm run build
+
+      - name: Install Capacitor Android toolchain & plugins
+        run: npm install --legacy-peer-deps --no-audit --no-fund @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
+
+      - name: Restore cached Sherpa-ONNX Android AAR
+        uses: actions/cache@v4
+        with:
+          path: .cache/sherpa-onnx-1.12.0.aar
+          key: sherpa-onnx-android-aar-1.12.0
+
+      - name: Download Sherpa-ONNX Android AAR (offline Japanese ASR for Android 11+)
+        run: |
+          mkdir -p .cache
+          AAR_PATH=".cache/sherpa-onnx-1.12.0.aar"
+          if [ ! -f "$AAR_PATH" ] || [ "$(stat -c%s "$AAR_PATH" 2>/dev/null || echo 0)" -lt 20000000 ]; then
+            echo "Downloading sherpa-onnx-1.12.0.aar..."
+            curl -fSL --retry 3 --retry-delay 4 \
+              "https://huggingface.co/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.0.aar" \
+              -o "${AAR_PATH}.tmp" \
+            || curl -fSL --retry 3 --retry-delay 4 \
+              "https://hf-mirror.com/csukuangfj/sherpa-onnx-libs/resolve/main/android/aar/sherpa-onnx-1.12.0.aar" \
+              -o "${AAR_PATH}.tmp"
+            mv "${AAR_PATH}.tmp" "$AAR_PATH"
+          else
+            echo "Reusing cached sherpa-onnx-1.12.0.aar"
+          fi
+          ls -lh "$AAR_PATH"
+
+      - name: Restore cached TinyASR native libraries (libtinyasr_jni.so)
+        id: tinyasr-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/tinyasr-jni
+          key: tinyasr-jni-v1-39021c53-${{ hashFiles('android-assets/native/tinyasr-jni/**') }}
+
+      - name: Build TinyASR native JNI libraries (arm64-v8a & armeabi-v7a)
+        run: |
+          set -euo pipefail
+          ARM64_SO=".cache/tinyasr-jni/arm64-v8a/libtinyasr_jni.so"
+          ARM32_SO=".cache/tinyasr-jni/armeabi-v7a/libtinyasr_jni.so"
+          if [ -f "$ARM64_SO" ] && [ -f "$ARM32_SO" ] \
+             && [ "$(stat -c%s "$ARM64_SO" 2>/dev/null || echo 0)" -gt 100000 ] \
+             && [ "$(stat -c%s "$ARM32_SO" 2>/dev/null || echo 0)" -gt 100000 ]; then
+            echo "Reusing cached TinyASR native JNI libraries:"
+            ls -lh "$ARM64_SO" "$ARM32_SO"
+            exit 0
+          fi
+
+          # 1. Ensure Rust stable (>= 1.85 for Rust 2024 edition) + Android cross-compile targets
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android armv7-linux-androideabi
+          rustc --version
+          cargo --version
+
+          # 2. Locate preinstalled Android NDK or install NDK r26d
+          NDK_DIR=""
+          NDK_SDK_LATEST=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)
+          for candidate in \
+            "${ANDROID_NDK_LATEST_HOME:-}" \
+            "${ANDROID_NDK_HOME:-}" \
+            "${ANDROID_NDK_ROOT:-}" \
+            "$NDK_SDK_LATEST"; do
+            if [ -n "$candidate" ] && [ -d "$candidate/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+              NDK_DIR="$candidate"
+              break
+            fi
+          done
+          if [ -z "$NDK_DIR" ]; then
+            echo "Installing Android NDK 26.3.11579264..."
+            sdkmanager "ndk;26.3.11579264"
+            NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using Android NDK: $NDK_DIR"
+
+          # 3. Fetch pinned upstream Telegram TinyASR Rust engine (zero external crate deps)
+          TINYASR_COMMIT="39021c5372df3d311c9968583c60331e03ab097b"
+          TINYASR_SRC="/tmp/tinyasr-src"
+          rm -rf "$TINYASR_SRC"
+          mkdir -p "$TINYASR_SRC"
+          git -C "$TINYASR_SRC" init -q
+          git -C "$TINYASR_SRC" remote add origin https://github.com/dkaraush/tinyasr.git
+          git -C "$TINYASR_SRC" fetch --depth 1 origin "$TINYASR_COMMIT"
+          git -C "$TINYASR_SRC" checkout -q FETCH_HEAD
+
+          mkdir -p .cache/tinyasr-jni/arm64-v8a .cache/tinyasr-jni/armeabi-v7a
+
+          # 4. Build arm64-v8a (AArch64 NEON + runtime dotprod/i8mm dispatch)
+          echo "Building TinyASR staticlib + JNI bridge for arm64-v8a..."
+          (
+            cd "$TINYASR_SRC"
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang" \
+            AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar" \
+            cargo build --release --features c-api --target aarch64-linux-android
+          )
+          "$TOOLCHAIN/aarch64-linux-android24-clang" \
+            -std=gnu11 -shared -fPIC -O3 -Wall -Wextra \
+            -I"$TINYASR_SRC/include" \
+            android-assets/native/tinyasr-jni/tinyasr_jni.c \
+            "$TINYASR_SRC/target/aarch64-linux-android/release/libtinyasr.a" \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--version-script=android-assets/native/tinyasr-jni/exports.map \
+            -llog -lm -ldl -lc \
+            -o "$ARM64_SO"
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
+
+          # 5. Build armeabi-v7a (ARMv7 NEON inline kernels)
+          echo "Building TinyASR staticlib + JNI bridge for armeabi-v7a..."
+          (
+            cd "$TINYASR_SRC"
+            RUSTFLAGS="-C target-feature=+neon" \
+            CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
+            CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
+            AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar" \
+            cargo build --release --features c-api --target armv7-linux-androideabi
+          )
+          "$TOOLCHAIN/armv7a-linux-androideabi24-clang" \
+            -std=gnu11 -shared -fPIC -O3 -mfpu=neon -Wall -Wextra \
+            -I"$TINYASR_SRC/include" \
+            android-assets/native/tinyasr-jni/tinyasr_jni.c \
+            "$TINYASR_SRC/target/armv7-linux-androideabi/release/libtinyasr.a" \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--version-script=android-assets/native/tinyasr-jni/exports.map \
+            -llog -lm -ldl -lc \
+            -o "$ARM32_SO"
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM32_SO"
+
+          # 6. Verify exported JNI entry points on both ABIs
+          for so in "$ARM64_SO" "$ARM32_SO"; do
+            echo "Verifying JNI exports in $so:"
+            "$TOOLCHAIN/llvm-nm" -D --defined-only "$so" | grep "Java_com_streamforge_cloudstream_TinyAsrLocalRecognizer_"
+            for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
+              if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$so" | grep -q "Java_com_streamforge_cloudstream_TinyAsrLocalRecognizer_${sym}"; then
+                echo "::error::Missing JNI symbol ${sym} in ${so}"
+                exit 1
+              fi
+            done
+          done
+          ls -lh "$ARM64_SO" "$ARM32_SO"
+          rm -rf "$TINYASR_SRC"
+
+      - name: Restore cached OpenASR native library (libopenasr_jni.so)
+        id: openasr-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/openasr-jni
+          key: openasr-jni-v5-ndk27-61630a0c-${{ hashFiles('android-assets/native/openasr-jni/**') }}
+
+      - name: Build OpenASR native JNI library (arm64-v8a)
+        run: |
+          set -euo pipefail
+          ARM64_SO=".cache/openasr-jni/arm64-v8a/libopenasr_jni.so"
+          if [ -f "$ARM64_SO" ] && [ "$(stat -c%s "$ARM64_SO" 2>/dev/null || echo 0)" -gt 200000 ]; then
+            echo "Reusing cached OpenASR native JNI library:"
+            ls -lh .cache/openasr-jni/arm64-v8a/
+            exit 0
+          fi
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+
+          NDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            sdkmanager "ndk;27.2.12479018"
+          fi
+          if [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            echo "::error::Android NDK 27.2.12479018 could not be installed"
+            exit 1
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Building OpenASR (QuintinShaw/openasr) with Android NDK: $NDK_DIR"
+
+          OPENASR_COMMIT="61630a0c177367fdf5634dcb0f13b39edd4a5326"
+          OPENASR_SRC="/tmp/openasr-src"
+          rm -rf "$OPENASR_SRC"
+          git clone --depth 1 https://github.com/QuintinShaw/openasr.git "$OPENASR_SRC"
+          git -C "$OPENASR_SRC" fetch --depth 1 origin "$OPENASR_COMMIT"
+          git -C "$OPENASR_SRC" checkout -q FETCH_HEAD
+          git -C "$OPENASR_SRC" submodule update --init --recursive
+
+          # Install aarch64-linux-android target INSIDE $OPENASR_SRC so rustup honors
+          # OpenASR's pinned rust-toolchain.toml (e.g. 1.100.1) rather than host default stable.
+          (
+            cd "$OPENASR_SRC"
+            rustup show active-toolchain || rustup show
+            rustup target add aarch64-linux-android
+            rustc --version
+            cargo --version
+            rustup target list --installed | grep -q '^aarch64-linux-android$'
+          )
+
+          mkdir -p .cache/openasr-jni/arm64-v8a
+          NDK_SYSROOT_LIB="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
+          (
+            cd "$OPENASR_SRC"
+            chmod +x tooling/android/cargo-android.sh
+            ANDROID_NDK_HOME="$NDK_DIR" \
+            ANDROID_ABI="arm64-v8a" \
+            ANDROID_PLATFORM="android-24" \
+            LIBOPUS_ANDROID_ABI="arm64-v8a" \
+            LIBOPUS_ANDROID_PLATFORM="24" \
+            OPENASR_ANDROID_API="24" \
+            OPENASR_ANDROID_ABI="arm64-v8a" \
+            CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-L native=$NDK_SYSROOT_LIB -C link-arg=-L$NDK_SYSROOT_LIB -C link-arg=-Wl,-soname,libopenasr_ffi.so -C link-arg=-Wl,-z,max-page-size=16384" \
+            ./tooling/android/cargo-android.sh build --release -p openasr-ffi
+          )
+
+          # Step 1: Compile C11 JNI wrapper to object file cleanly (avoids clang -x c archive bug)
+          OPENASR_JNI_OBJ="/tmp/openasr_jni.o"
+          "$TOOLCHAIN/aarch64-linux-android24-clang" \
+            -std=gnu11 -fPIC -O3 -Wall -Wextra \
+            -I"$OPENASR_SRC/crates/openasr-ffi/include" \
+            -c android-assets/native/openasr-jni/openasr_jni.c \
+            -o "$OPENASR_JNI_OBJ"
+
+          # Step 2: Link single self-contained libopenasr_jni.so from staticlib via clang++
+          # (provides C++ unwind/runtime glue for ggml inside libopenasr_ffi.a)
+          if ! "$TOOLCHAIN/aarch64-linux-android24-clang++" \
+            -shared -fPIC -O3 \
+            "$OPENASR_JNI_OBJ" \
+            "$OPENASR_SRC/target/aarch64-linux-android/release/libopenasr_ffi.a" \
+            -L"$NDK_SYSROOT_LIB" \
+            -Wl,-soname,libopenasr_jni.so \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--version-script=android-assets/native/openasr-jni/exports.map \
+            -Wl,--no-undefined \
+            -lc++_shared -llog -lm -ldl -lc \
+            -o "$ARM64_SO"; then
+            echo "::warning::Static link of libopenasr_ffi.a failed; falling back to shared libopenasr_ffi.so..."
+            cp -f "$OPENASR_SRC/target/aarch64-linux-android/release/libopenasr_ffi.so" ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so"
+            "$TOOLCHAIN/llvm-strip" --strip-unneeded ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so"
+            "$TOOLCHAIN/aarch64-linux-android24-clang" \
+              -shared -fPIC -O3 \
+              "$OPENASR_JNI_OBJ" \
+              -L".cache/openasr-jni/arm64-v8a" -lopenasr_ffi \
+              -L"$NDK_SYSROOT_LIB" \
+              -Wl,-soname,libopenasr_jni.so \
+              -Wl,--gc-sections \
+              -Wl,-z,max-page-size=16384 \
+              -Wl,--version-script=android-assets/native/openasr-jni/exports.map \
+              -Wl,--no-undefined \
+              -lc++_shared -llog -lm -ldl -lc \
+              -o "$ARM64_SO"
+          fi
+          rm -f "$OPENASR_JNI_OBJ"
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
+          if [ -f "$NDK_SYSROOT_LIB/libc++_shared.so" ]; then
+            cp -f "$NDK_SYSROOT_LIB/libc++_shared.so" ".cache/openasr-jni/arm64-v8a/libc++_shared.so"
+          fi
+
+          echo "OpenASR JNI ELF NEEDED libraries:"
+          "$TOOLCHAIN/llvm-readelf" -d "$ARM64_SO" | grep -E "NEEDED|SONAME" || true
+          for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
+            if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$ARM64_SO" | grep -q "Java_com_streamforge_cloudstream_OpenAsrLocalRecognizer_${sym}"; then
+              echo "::error::Missing OpenASR JNI symbol ${sym} in ${ARM64_SO}"
+              rm -f "$ARM64_SO"
+              exit 1
+            fi
+          done
+          ls -lh .cache/openasr-jni/arm64-v8a/
+          rm -rf "$OPENASR_SRC"
+
+      - name: Generate and sync Android Gradle project
+        env:
+          CI: 'true'
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+          if [ -f ".cache/sherpa-onnx-1.12.0.aar" ]; then
+            mkdir -p android/app/libs
+            cp -f ".cache/sherpa-onnx-1.12.0.aar" "android/app/libs/sherpa-onnx.aar"
+            echo "Bundled sherpa-onnx.aar into android/app/libs/"
+          fi
+          if [ -f ".cache/tinyasr-jni/arm64-v8a/libtinyasr_jni.so" ]; then
+            mkdir -p android/app/src/main/jniLibs/arm64-v8a
+            cp -f ".cache/tinyasr-jni/arm64-v8a/libtinyasr_jni.so" "android/app/src/main/jniLibs/arm64-v8a/libtinyasr_jni.so"
+            echo "Bundled arm64-v8a libtinyasr_jni.so into android/app/src/main/jniLibs/arm64-v8a/"
+          fi
+          if [ -f ".cache/tinyasr-jni/armeabi-v7a/libtinyasr_jni.so" ]; then
+            mkdir -p android/app/src/main/jniLibs/armeabi-v7a
+            cp -f ".cache/tinyasr-jni/armeabi-v7a/libtinyasr_jni.so" "android/app/src/main/jniLibs/armeabi-v7a/libtinyasr_jni.so"
+            echo "Bundled armeabi-v7a libtinyasr_jni.so into android/app/src/main/jniLibs/armeabi-v7a/"
+          fi
+          if [ -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" ]; then
+            mkdir -p android/app/src/main/jniLibs/arm64-v8a
+            cp -f ".cache/openasr-jni/arm64-v8a/libopenasr_jni.so" "android/app/src/main/jniLibs/arm64-v8a/libopenasr_jni.so"
+            if [ -f ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so" ]; then
+              cp -f ".cache/openasr-jni/arm64-v8a/libopenasr_ffi.so" "android/app/src/main/jniLibs/arm64-v8a/libopenasr_ffi.so"
+            fi
+            if [ -f ".cache/openasr-jni/arm64-v8a/libc++_shared.so" ]; then
+              cp -f ".cache/openasr-jni/arm64-v8a/libc++_shared.so" "android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so"
+            fi
+            echo "Bundled arm64-v8a OpenASR native libs into android/app/src/main/jniLibs/arm64-v8a/:"
+            ls -lh android/app/src/main/jniLibs/arm64-v8a/
+          else
+            echo "::warning::OpenASR arm64 native library (.cache/openasr-jni/arm64-v8a/libopenasr_jni.so) was not built; APK will fall back to Sherpa-ONNX for OpenASR."
+          fi
+          if [ -d "android-assets/res" ]; then
+            cp -rf android-assets/res/* android/app/src/main/res/
+            if [ -f "android-assets/res/drawable/splash.png" ]; then
+              rm -f android/app/src/main/res/drawable*/splash.xml
+              echo "Applied custom native Android splash screens to android/app/src/main/res/"
+            fi
+            mkdir -p android/app/src/main/res/values-v31
+            printf '%s\n' \
+              '<?xml version="1.0" encoding="utf-8"?>' \
+              '<resources>' \
+              '    <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">' \
+              '        <item name="android:windowSplashScreenBackground">#F8FAFC</item>' \
+              '        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>' \
+              '        <item name="android:windowSplashScreenIconBackgroundColor">#0B2F7D</item>' \
+              '        <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>' \
+              '    </style>' \
+              '</resources>' > android/app/src/main/res/values-v31/styles.xml
+            echo "Applied custom app launcher icons and Android 12+ splash style to android/app/src/main/res/"
+          fi
+          if [ -d "android-assets/java" ]; then
+            cp -r android-assets/java/* android/app/src/main/java/
+            echo "Copied native Android InAppBrowserActivity & NativeBrowserPlugin"
+          fi
+          if [ -d "android-assets/kotlin" ]; then
+            cp -r android-assets/kotlin/* android/app/src/main/java/
+            echo "Copied Jetpack Compose Material 3 Kotlin sources into android/app/src/main/java/"
+          fi
+          node -e '
+            const fs = require("fs");
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(manifestPath, "utf8");
+            if (!xml.includes("android:usesCleartextTraffic")) {
+              xml = xml.replace("<application", "<application\n        android:usesCleartextTraffic=\"true\"");
+            }
+            if (!xml.includes("android:requestLegacyExternalStorage")) {
+              xml = xml.replace("<application", "<application\n        android:requestLegacyExternalStorage=\"true\"");
+            }
+            if (!xml.includes("android:extractNativeLibs")) {
+              xml = xml.replace("<application", "<application\n        android:extractNativeLibs=\"true\"");
+            }
+            if (!xml.includes(".InAppBrowserActivity")) {
+              const activityTag = "        <activity android:name=\".InAppBrowserActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@android:style/Theme.Material.Light.NoActionBar\" />\n";
+              xml = xml.replace("</application>", `${activityTag}    </application>`);
+            }
+            if (!xml.includes(".NativeAsrControlActivity")) {
+              const composeActivityTag = "        <activity android:name=\".NativeAsrControlActivity\" android:configChanges=\"orientation|screenSize|keyboardHidden\" android:exported=\"false\" android:theme=\"@style/AppTheme.NoActionBar\" />\n";
+              xml = xml.replace("</application>", `${composeActivityTag}    </application>`);
+            }
+            if (!xml.includes(".FloatingPipService")) {
+              const serviceTag = "        <service android:name=\".FloatingPipService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />\n";
+              xml = xml.replace("</application>", `${serviceTag}    </application>`);
+            }
+            if (!xml.includes("com.google.android.gms.version")) {
+              const gmsValuesDir = "android/app/src/main/res/values";
+              const gmsValuesPath = `${gmsValuesDir}/gms.xml`;
+              if (!fs.existsSync(gmsValuesPath)) {
+                fs.mkdirSync(gmsValuesDir, { recursive: true });
+                fs.writeFileSync(
+                  gmsValuesPath,
+                  "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n    <integer name=\"google_play_services_version\">12451000</integer>\n</resources>\n",
+                  "utf8"
+                );
+              }
+              const gmsMetaTag = "        <meta-data android:name=\"com.google.android.gms.version\" android:value=\"@integer/google_play_services_version\" />\n";
+              xml = xml.replace("</application>", `${gmsMetaTag}    </application>`);
+              console.log("Injected com.google.android.gms.version meta-data into AndroidManifest.xml");
+            }
+            const perms = [
+              "    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" />",
+              "    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" />",
+              "    <uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />",
+              "    <uses-permission android:name=\"android.permission.SYSTEM_ALERT_WINDOW\" />",
+              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE\" />",
+              "    <uses-permission android:name=\"android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK\" />"
+            ];
+            for (const p of perms) {
+              const permName = p.match(/android:name="([^"]+)"/)[1];
+              if (!xml.includes(permName)) {
+                xml = xml.replace("</manifest>", `${p}\n</manifest>`);
+              }
+            }
+            const filePathsPath = "android/app/src/main/res/xml/file_paths.xml";
+            if (fs.existsSync(filePathsPath)) {
+              let fp = fs.readFileSync(filePathsPath, "utf8");
+              if (!fp.includes("path=\"updates/\"")) {
+                fp = fp.replace("</paths>", "    <cache-path name=\"apk_updates\" path=\"updates/\" />\n</paths>");
+                fs.writeFileSync(filePathsPath, fp, "utf8");
+                console.log("Added apk_updates cache-path to file_paths.xml");
+              }
+            }
+            if (!xml.includes("<queries>")) {
+              const queriesXml = [
+                "    <queries>",
+                "        <intent>",
+                "            <action android:name=\"android.speech.RecognitionService\" />",
+                "        </intent>",
+                "        <intent>",
+                "            <action android:name=\"android.intent.action.VIEW\" />",
+                "            <data android:scheme=\"https\" android:mimeType=\"video/*\" />",
+                "        </intent>",
+                "        <intent>",
+                "            <action android:name=\"android.intent.action.VIEW\" />",
+                "            <data android:scheme=\"http\" android:mimeType=\"video/*\" />",
+                "        </intent>",
+                "        <package android:name=\"com.lagradost.cloudstream3\" />",
+                "        <package android:name=\"com.lagradost.cloudstream3.prerelease\" />",
+                "        <package android:name=\"com.lagradost.cloudstream3.beta\" />",
+                "        <package android:name=\"com.mxtech.videoplayer.ad\" />",
+                "        <package android:name=\"com.mxtech.videoplayer.pro\" />",
+                "        <package android:name=\"com.mxtech.videoplayer.beta\" />",
+                "        <package android:name=\"org.videolan.vlc\" />",
+                "        <package android:name=\"is.xyz.mpv\" />",
+                "        <package android:name=\"com.brouken.player\" />",
+                "        <package android:name=\"dev.anilbeesetti.nextplayer\" />",
+                "        <package android:name=\"com.newin.nplayer.pro\" />",
+                "        <package android:name=\"com.newin.nplayer.free\" />",
+                "        <package android:name=\"org.xbmc.kodi\" />",
+                "        <package android:name=\"com.kmplayer\" />",
+                "        <package android:name=\"com.video.player.videoplayer\" />",
+                "    </queries>"
+              ].join("\n");
+              xml = xml.replace("</manifest>", `${queriesXml}\n</manifest>`);
+            }
+            fs.writeFileSync(manifestPath, xml, "utf8");
+
+            const rootGradlePath = "android/build.gradle";
+            if (fs.existsSync(rootGradlePath)) {
+              let rootGradle = fs.readFileSync(rootGradlePath, "utf8");
+              if (!rootGradle.includes("kotlin-gradle-plugin")) {
+                rootGradle = rootGradle.replace(
+                  /classpath\s+["\x27]com\.android\.tools\.build:gradle:[^"\x27]+["\x27]/,
+                  (m) => `${m}\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22"`
+                );
+                fs.writeFileSync(rootGradlePath, rootGradle, "utf8");
+                console.log("Injected Kotlin Gradle plugin 1.9.22 into android/build.gradle");
+              }
+            }
+
+            const gradlePath = "android/app/build.gradle";
+            if (fs.existsSync(gradlePath)) {
+              let gradle = fs.readFileSync(gradlePath, "utf8");
+              const runNumber = Number.parseInt(process.env.GITHUB_RUN_NUMBER || "1", 10) || 1;
+              const versionCode = 1000 + runNumber;
+              const refName = process.env.GITHUB_REF_NAME || "";
+              const versionName = /^v\d/.test(refName) ? refName.slice(1) : `1.0.${runNumber}`;
+              gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${versionCode}`);
+              gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${versionName}"`);
+              if (!gradle.includes("kotlin-android")) {
+                gradle = gradle.replace(
+                  /apply plugin:\s*["\x27]com\.android\.application["\x27]/,
+                  "apply plugin: \"com.android.application\"\napply plugin: \"kotlin-android\""
+                );
+                console.log("Applied kotlin-android plugin in android/app/build.gradle");
+              }
+              if (!gradle.includes("abiFilters")) {
+                gradle = gradle.replace(
+                  /defaultConfig\s*\{/,
+                  "defaultConfig {\n        ndk {\n            abiFilters \"arm64-v8a\", \"armeabi-v7a\"\n        }"
+                );
+                console.log("Injected ARM-only NDK abiFilters into android/app/build.gradle");
+              }
+              if (!gradle.includes("libc++_shared.so")) {
+                gradle = gradle.replace(
+                  /android\s*\{/,
+                  "android {\n    packagingOptions {\n        pickFirst \"**/libc++_shared.so\"\n    }"
+                );
+                console.log("Injected libc++_shared.so pickFirst packaging option into android/app/build.gradle");
+              }
+              if (!gradle.includes("kotlinCompilerExtensionVersion")) {
+                const composeBlock = [
+                  "    compileOptions {",
+                  "        sourceCompatibility JavaVersion.VERSION_17",
+                  "        targetCompatibility JavaVersion.VERSION_17",
+                  "    }",
+                  "    kotlinOptions {",
+                  "        jvmTarget = \"17\"",
+                  "    }",
+                  "    buildFeatures {",
+                  "        compose true",
+                  "    }",
+                  "    composeOptions {",
+                  "        kotlinCompilerExtensionVersion = \"1.5.10\"",
+                  "    }"
+                ].join("\n");
+                gradle = gradle.replace(/android\s*\{/, `android {\n${composeBlock}`);
+                console.log("Enabled Jetpack Compose (Compiler 1.5.10 / JVM 17) in android/app/build.gradle");
+              }
+              if (!gradle.includes("androidx.compose:compose-bom")) {
+                const composeDeps = [
+                  "    implementation platform(\"androidx.compose:compose-bom:2024.06.00\")",
+                  "    implementation \"androidx.compose.ui:ui\"",
+                  "    implementation \"androidx.compose.ui:ui-graphics\"",
+                  "    implementation \"androidx.compose.foundation:foundation\"",
+                  "    implementation \"androidx.compose.material3:material3\"",
+                  "    implementation \"androidx.activity:activity-compose:1.9.0\"",
+                  "    implementation \"org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1\""
+                ].join("\n");
+                gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${composeDeps}`);
+                console.log("Injected Jetpack Compose BOM 2024.06.00 + Material 3 dependencies into android/app/build.gradle");
+              }
+              if (!gradle.includes("media3-exoplayer")) {
+                const media3Deps = [
+                  "    implementation \"com.google.guava:guava:32.1.3-android\"",
+                  "    implementation \"androidx.media3:media3-exoplayer:1.3.1\"",
+                  "    implementation \"androidx.media3:media3-exoplayer-hls:1.3.1\"",
+                  "    implementation \"androidx.webkit:webkit:1.9.0\""
+                ].join("\n");
+                gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${media3Deps}`);
+                console.log("Injected Media3 ExoPlayer 1.3.1 + HLS + AndroidX WebKit dependencies into android/app/build.gradle");
+              }
+              if (fs.existsSync("android/app/libs/sherpa-onnx.aar") && !gradle.includes("sherpa-onnx.aar")) {
+                const sherpaDeps = [
+                  "    implementation files(\"libs/sherpa-onnx.aar\")",
+                  "    implementation \"org.jetbrains.kotlin:kotlin-stdlib:1.9.22\""
+                ].join("\n");
+                gradle = gradle.replace(/dependencies\s*\{/, `dependencies {\n${sherpaDeps}`);
+                console.log("Injected Sherpa-ONNX AAR + kotlin-stdlib into android/app/build.gradle");
+              }
+              fs.writeFileSync(gradlePath, gradle, "utf8");
+              console.log(`Updated Android versionCode=${versionCode}, versionName=${versionName}`);
+            }
+
+            const mainActivityPath = "android/app/src/main/java/com/streamforge/cloudstream/MainActivity.java";
+            if (fs.existsSync(mainActivityPath)) {
+              const ma = fs.readFileSync(mainActivityPath, "utf8");
+              if (!ma.includes("NativeBrowserPlugin.class")) {
+                const updatedMa = [
+                  "package com.streamforge.cloudstream;",
+                  "",
+                  "import android.os.Bundle;",
+                  "import com.getcapacitor.BridgeActivity;",
+                  "",
+                  "public class MainActivity extends BridgeActivity {",
+                  "    @Override",
+                  "    public void onCreate(Bundle savedInstanceState) {",
+                  "        registerPlugin(NativeBrowserPlugin.class);",
+                  "        super.onCreate(savedInstanceState);",
+                  "    }",
+                  "}",
+                  ""
+                ].join("\n");
+                fs.writeFileSync(mainActivityPath, updatedMa, "utf8");
+                console.log("Registered NativeBrowserPlugin in MainActivity.java");
+              }
+            }
+
+            const pluginsPath = "android/app/src/main/assets/capacitor.plugins.json";
+            const pluginsRaw = fs.readFileSync(pluginsPath, "utf8");
+            console.log("Registered Capacitor plugins:\n" + pluginsRaw);
+            if (!pluginsRaw.includes("Filesystem") || !pluginsRaw.includes("Share")) {
+              console.error("Missing Filesystem or Share plugin in capacitor.plugins.json");
+              process.exit(1);
+            }
+          '
+          chmod +x android/gradlew
+
+      - name: Restore cached debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+          restore-keys: |
+            android-debug-keystore-
+
+      - name: Prepare persistent debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          if [ -f "android-assets/debug.keystore" ]; then
+            cp "android-assets/debug.keystore" "$HOME/.android/debug.keystore"
+            echo "Using repository persistent debug keystore: android-assets/debug.keystore"
+          elif [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated new persistent debug keystore (cached for future runs)."
+          else
+            echo "Reusing cached persistent debug keystore."
+          fi
+          keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | grep -E "SHA256:|Valid from:" || true
+
+      - name: Resolve version metadata
+        run: |
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
+          VERSION_CODE=$((1000 + RUN_NUM))
+          if echo "${GITHUB_REF_NAME}" | grep -Eq '^v[0-9]'; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            RELEASE_TAG="v1.0.${RUN_NUM}"
+            VERSION_NAME="1.0.${RUN_NUM}"
+          fi
+          {
+            echo "VERSION_CODE=${VERSION_CODE}"
+            echo "VERSION_NAME=${VERSION_NAME}"
+            echo "RELEASE_TAG=${RELEASE_TAG}"
+          } >> "$GITHUB_ENV"
+          echo "Resolved release tag=${RELEASE_TAG}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}"
+
+      - name: Restore Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('package.json', 'android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Build Debug APK
+        if: ${{ inputs.build_type == 'debug' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: android
+        run: |
+          set -euo pipefail
+          export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=2000"
+          build_ok=0
+          for attempt in 1 2 3; do
+            echo "Running ./gradlew assembleDebug (attempt ${attempt}/3)..."
+            extra_flags=""
+            if [ "$attempt" -eq 3 ]; then
+              extra_flags="--refresh-dependencies"
+            fi
+            if ./gradlew assembleDebug --no-daemon --stacktrace $extra_flags; then
+              build_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Gradle download/build failed on attempt ${attempt}, retrying in 15s..."
+              sleep 15
+            fi
+          done
+          if [ "$build_ok" -ne 1 ]; then
+            echo "::error::Gradle assembleDebug failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            exit 1
+          fi
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
+          SIGNED_APK="app/build/outputs/apk/debug/cloudstream-forge-${RELEASE_TAG}-debug.apk"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Detected ANDROID_KEYSTORE_BASE64 secret — signing debug APK with your permanent keystore."
+            export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > raw-keystore.p12
+            KS_FILE="raw-keystore.p12"
+            if ! keytool -list -keystore "$KS_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+              echo "Keystore not directly readable by Java 17 keytool; normalizing via OpenSSL PKCS#12..."
+              openssl pkcs12 -in "$KS_FILE" -passin env:ANDROID_KEYSTORE_PASSWORD -nodes -out temp-ks.pem
+              openssl pkcs12 -export -in temp-ks.pem -inkey temp-ks.pem -name "$ANDROID_KEY_ALIAS" -passout env:ANDROID_KEYSTORE_PASSWORD -out normalized-keystore.p12
+              rm -f temp-ks.pem
+              KS_FILE="normalized-keystore.p12"
+            fi
+            ALIGNED_APK="app/build/outputs/apk/debug/app-debug-aligned.apk"
+            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$DEBUG_APK" "$ALIGNED_APK"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              --ks "$KS_FILE" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            CERT_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$SIGNED_APK")
+            echo "$CERT_OUT"
+            CERT_SHA256=$(echo "$CERT_OUT" | awk '/certificate SHA-256 digest:/ {print $NF; exit}')
+            echo "CERT_SHA256=${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
+            rm -f raw-keystore.p12 normalized-keystore.p12 temp-ks.pem "${SIGNED_APK}.idsig" "$ALIGNED_APK" "$DEBUG_APK"
+            echo "SIGN_MODE=Secret 正式签名 (Debug 构建)" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=true" >> "$GITHUB_ENV"
+          else
+            CERT_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$DEBUG_APK")
+            echo "$CERT_OUT"
+            CERT_SHA256=$(echo "$CERT_OUT" | awk '/certificate SHA-256 digest:/ {print $NF; exit}')
+            echo "CERT_SHA256=${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
+            mv "$DEBUG_APK" "$SIGNED_APK"
+            echo "SIGN_MODE=持久化 Debug 证书签名" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=false" >> "$GITHUB_ENV"
+          fi
+          if [ -x "$BUILD_TOOLS_DIR/aapt" ]; then
+            "$BUILD_TOOLS_DIR/aapt" dump badging "$SIGNED_APK" | head -n 5 || true
+          fi
+          echo "Verifying native ASR .so libraries inside signed Debug APK:"
+          unzip -l "$SIGNED_APK" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(openasr|tinyasr|sherpa|c\+\+_shared)" || true
+          if ! unzip -l "$SIGNED_APK" | grep -q "lib/arm64-v8a/libopenasr_jni.so"; then
+            echo "::error::lib/arm64-v8a/libopenasr_jni.so is missing from $SIGNED_APK"
+            exit 1
+          fi
+
+      - name: Build & Sign Release APK
+        if: ${{ inputs.build_type != 'debug' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: android
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME/build-tools"/* | sort -V | tail -n 1)
+          export GRADLE_OPTS="${GRADLE_OPTS:-} -Dorg.gradle.internal.http.connectionTimeout=120000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=2000"
+
+          build_ok=0
+          for attempt in 1 2 3; do
+            echo "Running ./gradlew assembleRelease (attempt ${attempt}/3)..."
+            extra_flags=""
+            if [ "$attempt" -eq 3 ]; then
+              extra_flags="--refresh-dependencies"
+            fi
+            if ./gradlew assembleRelease --no-daemon --stacktrace $extra_flags; then
+              build_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Gradle download/build failed on attempt ${attempt}, retrying in 15s..."
+              sleep 15
+            fi
+          done
+          if [ "$build_ok" -ne 1 ]; then
+            echo "::error::Gradle assembleRelease failed after 3 attempts (check 'Could not resolve' or 'Caused by:' lines above)."
+            exit 1
+          fi
+
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          ALIGNED_APK="app/build/outputs/apk/release/app-release-aligned.apk"
+          SIGNED_APK="app/build/outputs/apk/release/cloudstream-forge-${RELEASE_TAG}.apk"
+
+          "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            export ANDROID_KEY_PASSWORD="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > raw-keystore.p12
+            KS_FILE="raw-keystore.p12"
+            if ! keytool -list -keystore "$KS_FILE" -storepass "$ANDROID_KEYSTORE_PASSWORD" -alias "$ANDROID_KEY_ALIAS" >/dev/null 2>&1; then
+              echo "Keystore not directly readable by Java 17 keytool; normalizing via OpenSSL PKCS#12..."
+              openssl pkcs12 -in "$KS_FILE" -passin env:ANDROID_KEYSTORE_PASSWORD -nodes -out temp-ks.pem
+              openssl pkcs12 -export -in temp-ks.pem -inkey temp-ks.pem -name "$ANDROID_KEY_ALIAS" -passout env:ANDROID_KEYSTORE_PASSWORD -out normalized-keystore.p12
+              rm -f temp-ks.pem
+              KS_FILE="normalized-keystore.p12"
+            fi
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              --ks "$KS_FILE" \
+              --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass env:ANDROID_KEY_PASSWORD \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            echo "SIGN_MODE=Secret 正式签名 (Release)" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=true" >> "$GITHUB_ENV"
+          else
+            echo "未配置 ANDROID_KEYSTORE_BASE64 Secret，使用持久化 Debug 证书签署 Release APK（注意：无 Secret 时缓存可能失效）"
+            "$BUILD_TOOLS_DIR/apksigner" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              --ks "$HOME/.android/debug.keystore" \
+              --ks-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --key-pass pass:android \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            echo "SIGN_MODE=持久化 Debug 证书签名 (Release 优化包)" >> "$GITHUB_ENV"
+            echo "USED_PERSISTENT_SECRET=false" >> "$GITHUB_ENV"
+          fi
+
+          CERT_OUT=$("$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs "$SIGNED_APK")
+          echo "$CERT_OUT"
+          CERT_SHA256=$(echo "$CERT_OUT" | awk '/certificate SHA-256 digest:/ {print $NF; exit}')
+          echo "CERT_SHA256=${CERT_SHA256:-未知}" >> "$GITHUB_ENV"
+          if [ -x "$BUILD_TOOLS_DIR/aapt" ]; then
+            "$BUILD_TOOLS_DIR/aapt" dump badging "$SIGNED_APK" | head -n 5 || true
+          fi
+          echo "Verifying native ASR .so libraries inside signed Release APK:"
+          unzip -l "$SIGNED_APK" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(openasr|tinyasr|sherpa|c\+\+_shared)" || true
+          if ! unzip -l "$SIGNED_APK" | grep -q "lib/arm64-v8a/libopenasr_jni.so"; then
+            echo "::error::lib/arm64-v8a/libopenasr_jni.so is missing from $SIGNED_APK"
+            exit 1
+          fi
+
+          rm -f release-keystore.jks raw-keystore.p12 normalized-keystore.p12 temp-ks.pem "${SIGNED_APK}.idsig" "$ALIGNED_APK" "$UNSIGNED_APK"
+
+      - name: Generate Changelog & Release Notes
+        id: changelog
+        env:
+          CUSTOM_NOTES: ${{ inputs.release_notes }}
+          BEFORE_SHA: ${{ github.event.before }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          BUILD_TIME_UTC=$(date -u +"%Y-%m-%d %H:%M UTC")
+          export BUILD_TIME_UTC
+          mapfile -t APK_ARRAY < <(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
+
+          rm -f SHA256SUMS.txt
+          touch SHA256SUMS.txt
+          for f in "${APK_ARRAY[@]}"; do
+            NAME=$(basename "$f")
+            SHA=$(sha256sum "$f" | awk '{print $1}')
+            echo "${SHA}  ${NAME}" >> SHA256SUMS.txt
+          done
+
+          node <<'NODE_CHANGELOG'
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const runGit = (args) => {
+            try {
+              return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 24 * 1024 * 1024 }).trim();
+            } catch {
+              return '';
+            }
+          };
+
+          const headSha = process.env.GITHUB_SHA || 'HEAD';
+          const releaseTag = process.env.RELEASE_TAG || 'v1.0.0';
+          const versionName = process.env.VERSION_NAME || '1.0.0';
+          const versionCode = process.env.VERSION_CODE || '1001';
+          const signMode = process.env.SIGN_MODE || '自动签名';
+          const certSha = process.env.CERT_SHA256 || '未知';
+          const eventName = process.env.GITHUB_EVENT_NAME || 'push';
+          const customNotes = (process.env.CUSTOM_NOTES || '').trim();
+          const beforeSha = (process.env.BEFORE_SHA || '').trim();
+          const geminiApiKey = (process.env.GEMINI_API_KEY || '').trim();
+
+          const isValidRef = (ref) => Boolean(ref && !/^0+$/.test(ref) && runGit(['cat-file', '-t', ref]) === 'commit');
+          const prevTag = runGit(['describe', '--tags', '--abbrev=0', `${headSha}^`]);
+          const parentSha = runGit(['rev-parse', `${headSha}^`]);
+
+          let baseRef = '';
+          if (eventName === 'push' && isValidRef(beforeSha) && beforeSha !== headSha) {
+            baseRef = beforeSha;
+          } else if (isValidRef(prevTag)) {
+            baseRef = prevTag;
+          } else if (isValidRef(beforeSha) && beforeSha !== headSha) {
+            baseRef = beforeSha;
+          } else if (isValidRef(parentSha)) {
+            baseRef = parentSha;
+          }
+
+          const SEP_REC = '\x1e';
+          const SEP_FLD = '\x1f';
+          const logArgs = baseRef
+            ? ['log', `${baseRef}..${headSha}`, '--no-merges', `--pretty=format:${SEP_REC}%H${SEP_FLD}%s${SEP_FLD}%b`]
+            : ['log', '-n', '10', '--no-merges', `--pretty=format:${SEP_REC}%H${SEP_FLD}%s${SEP_FLD}%b`];
+          let rawLog = runGit(logArgs);
+          if (!rawLog) {
+            rawLog = runGit(['log', '-n', '1', `--pretty=format:${SEP_REC}%H${SEP_FLD}%s${SEP_FLD}%b`]);
+          }
+
+          const commits = rawLog
+            .split(SEP_REC)
+            .map((chunk) => chunk.trim())
+            .filter(Boolean)
+            .map((chunk) => {
+              const [hash = '', subject = '', body = ''] = chunk.split(SEP_FLD);
+              const filesRaw = hash ? runGit(['diff-tree', '--no-commit-id', '--name-only', '-r', hash]) : '';
+              const files = filesRaw ? filesRaw.split(/\r?\n/).filter(Boolean) : [];
+              const bodyLines = body
+                .split(/\r?\n/)
+                .map((l) => l.trim().replace(/^[-*•\d.)]+\s*/, ''))
+                .filter((l) => l && !/^(?:signed-off-by|co-authored-by|reviewed-by|change-id):/i.test(l));
+              return { hash, subject: subject.trim(), bodyLines, files };
+            })
+            .filter((c) => c.subject);
+
+          const categories = [
+            { key: 'feat', title: '✨ 新增功能', items: [] },
+            { key: 'fix', title: '🐛 Bug 修复', items: [] },
+            { key: 'perf', title: '⚡ 优化与改进', items: [] },
+          ];
+          const catMap = Object.fromEntries(categories.map((c) => [c.key, c]));
+
+          const classifyText = (text) => {
+            const s = (text || '').toLowerCase();
+            if (/^fix(?:\([^)]*\))?!?:/.test(s) || /(?:修复|解决|修正|补丁|异常|闪退|失效|报错|截断|误判|丢失|空指针|无法|bug|hotfix|\bfix(?:ed)?\b|\bresolve\b)/.test(s)) {
+              return 'fix';
+            }
+            if (/^feat(?:\([^)]*\))?!?:/.test(s) || /(?:新增|添加|加入|增加|支持|引入|实现|上线|绕过|移除|删除|\badd(?:ed)?\b|\bfeature\b|\bremove\b)/.test(s)) {
+              return 'feat';
+            }
+            return 'perf';
+          };
+
+          const isGenericSubject = (subject) => {
+            const s = subject.trim().toLowerCase();
+            if (s.length <= 3) return true;
+            return /^(?:update|sync|wip|commit|save|auto\s*commit|update\s+from\s+ai\s*studio|chore:\s*sync|更新|更新代码|提交|同步|修复|修改|优化)$/i.test(s);
+          };
+
+          const cleanCommitText = (text) =>
+            (text || '')
+              .replace(/^(?:feat|fix|perf|ui|style|refactor|build|ci|test|docs|chore)(?:\([^)]*\))?!?:\s*/i, '')
+              .replace(/\s*[（(](?:提交|改动)[^）)]*[）)]\s*/g, '')
+              .trim();
+
+          const addEntry = (catKey, title, description = '', dedupeKey = '') => {
+            const bucket = catMap[catKey] || catMap.perf;
+            const cleanTitle = cleanCommitText(title);
+            if (!cleanTitle) return;
+            const norm = (dedupeKey || cleanTitle).toLowerCase().replace(/[\s`'"()（），。、：:;；\-_.]+/g, '');
+            if (bucket.items.some((it) => it.norm === norm || (norm.length >= 6 && (it.norm.includes(norm) || norm.includes(it.norm))))) {
+              return;
+            }
+            bucket.items.push({ title: cleanTitle, description: cleanCommitText(description), norm });
+          };
+
+          // 1. Collect descriptive commits (skip test/doc-only or generic placeholder commits)
+          for (const c of commits) {
+            const onlyAuxFiles =
+              c.files.length > 0 &&
+              c.files.every((f) => /\.test\.[cm]?[jt]sx?$/i.test(f) || /\.(?:md|txt)$/i.test(f) || f === 'package-lock.json');
+            if (onlyAuxFiles) continue;
+            if (isGenericSubject(c.subject) && c.bodyLines.length === 0) continue;
+
+            if (c.bodyLines.length >= 2) {
+              for (const line of c.bodyLines) {
+                const colonIdx = line.search(/[：:—-]{1,2}\s*/);
+                let itemTitle = line;
+                let itemDesc = '';
+                if (colonIdx > 2 && colonIdx < 36) {
+                  itemTitle = line.slice(0, colonIdx).trim();
+                  itemDesc = line.slice(colonIdx).replace(/^[：:—\s-]+/, '').trim();
+                }
+                addEntry(classifyText(line), itemTitle, itemDesc);
+              }
+              continue;
+            }
+
+            if (!isGenericSubject(c.subject)) {
+              addEntry(classifyText(c.subject), c.subject, c.bodyLines.join('；'));
+            }
+          }
+
+          // 2. Analyze product code diff cleanly (ignoring test/doc/workflow noise so template text never false-triggers)
+          const diffBase = isValidRef(baseRef) ? baseRef : parentSha;
+          const fileStats = [];
+          const fileAddedText = new Map();
+
+          if (isValidRef(diffBase)) {
+            const numRaw = runGit(['diff', '--numstat', diffBase, headSha]);
+            for (const line of numRaw.split(/\r?\n/)) {
+              if (!line.trim()) continue;
+              const parts = line.split('\t');
+              const add = parts[0] === '-' ? 0 : Number.parseInt(parts[0], 10) || 0;
+              const del = parts[1] === '-' ? 0 : Number.parseInt(parts[1], 10) || 0;
+              let filePath = parts[2] || '';
+              if (filePath.includes('=>')) {
+                filePath = (filePath.split('=>').pop() || filePath).replace(/[{}]/g, '').trim();
+              }
+              if (filePath) fileStats.push({ path: filePath, add, del });
+            }
+
+            const rawUnified = runGit(['diff', '-U0', diffBase, headSha, '--', 'src/', 'android-assets/', 'server.ts']);
+            let curFile = '';
+            for (const line of rawUnified.split(/\r?\n/)) {
+              if (line.startsWith('diff --git ')) {
+                const m = line.match(/^diff --git a\/.+ b\/(.+)$/);
+                curFile = m ? m[1] : '';
+                if (curFile && !fileAddedText.has(curFile)) fileAddedText.set(curFile, []);
+                continue;
+              }
+              if (!curFile || line.startsWith('+++ ') || !line.startsWith('+')) continue;
+              const addedLine = line.slice(1);
+              // Ignore embedded workflow changelog template lines inside cloudstream.ts
+              if (curFile === 'src/lib/cloudstream.ts' && /NODE_CHANGELOG|signalDetectors|build-apk\.yml|CHANGELOG\.md/.test(addedLine)) {
+                continue;
+              }
+              fileAddedText.get(curFile).push(addedLine);
+            }
+          }
+
+          const signalDetectors = [
+            {
+              key: 'external_player_cloudstream',
+              cat: 'feat',
+              test: (text, file) =>
+                /(?:externalPlayer|openExternalPlayer|listExternalPlayers|com\.lagradost\.cloudstream3)/i.test(text) ||
+                /externalPlayer\.ts$/.test(file),
+              title: '支持第三方播放器与 CloudStream 跳转播放',
+              description: '长按「复制直链」可选择 CloudStream、MX Player、VLC 等第三方播放器直接跳转播放，并支持设为默认应用后一键直连。',
+            },
+            {
+              key: 'pure_url_copy',
+              cat: 'perf',
+              test: (text, file) =>
+                /ExtractorWorkbench\.tsx$/.test(file) && /handleCopyRouteInfo/.test(text) && /route\.streamUrl/.test(text),
+              title: '精简「复制直链」复制内容',
+              description: '点击「复制直链」仅复制纯 HTTP/HTTPS 播放地址，不再附加 Referer 或 UA 等多余信息。',
+            },
+            {
+              key: 'adblock_http_silent_warmup',
+              cat: 'feat',
+              test: (text, file) =>
+                (/adblockBypass|playbackVerifier|nativeBrowser/.test(file) || /adblockBypass/.test(text)) &&
+                /E_ADBLOCK|warmNativeAdblockSession|silentOnly/.test(text),
+              title: '新增反广告线路纯 HTTP 绕过与后台静默预热',
+              description: '遇到反广告拦截线路时优先尝试纯 HTTP 绕过，受阻时在后台静默完成会话预热，减少手动打开内置浏览器操作。',
+            },
+            {
+              key: 'cookie_multi_split_fix',
+              cat: 'fix',
+              test: (text, file) =>
+                /playbackVerifier|clientExtract|nativeBrowser/.test(file) &&
+                /split\s*\(\s*['"];['"]\s*\)/i.test(text) &&
+                /cookie/i.test(text),
+              title: '修复多段 Cookie 拼接截断问题',
+              description: '修正分号分隔的多段 Cookie 仅保留首段导致验证或登录态丢失的问题。',
+            },
+            {
+              key: 'http_403_token_refresh',
+              cat: 'fix',
+              test: (text) => /403/.test(text) && /(?:challengeRefreshed|__ptok|csrf|refresh)/i.test(text),
+              title: '修复 HTTP 403 误判并支持详情页令牌刷新',
+              description: '遇到 403 响应时自动回源刷新详情页动态令牌并重试，减少误报错。',
+            },
+            {
+              key: 'session_ttl_countdown',
+              cat: 'perf',
+              test: (text) => /(?:HostSessionStatus|expiresAt|倒计时|有效期)/.test(text),
+              title: '新增人机验证会话有效期与失效提醒',
+              description: '实时估算或解析人机验证有效期，方便在会话过期前及时重新验证。',
+            },
+            {
+              key: 'gridview_card_pan',
+              cat: 'perf',
+              test: (text, file) =>
+                /ExtractorWorkbench\.tsx$/.test(file) &&
+                /(?:translateX|onPointerDown|平移)/.test(text) &&
+                /(?:poster|cover|封面)/.test(text),
+              title: '优化双列封面卡片浏览体验',
+              description: '保持每行双列展示的同时支持宽幅封面左右触摸平移预览完整画面。',
+            },
+            {
+              key: 'native_webview_silent',
+              cat: 'perf',
+              test: (text, file) =>
+                /NativeBrowserPlugin\.java$/.test(file) && /silentOnly|minDwellMs/.test(text),
+              title: '优化 Android 原生 WebView 静默验证',
+              description: '增强后台无弹窗挑战与会话 Cookie 自动同步能力。',
+            },
+          ];
+
+          const areaFallbackTitle = (filePath) => {
+            if (/ExtractorWorkbench\.tsx$/.test(filePath)) return '优化提取工作台界面与交互逻辑';
+            if (/playbackVerifier\.ts$/.test(filePath)) return '优化播放线路探测与流媒体解密逻辑';
+            if (/clientExtract\.ts$|extractor\.ts$/.test(filePath)) return '调整网页抓取与站点规则解析逻辑';
+            if (/nativeBrowser\.ts$|NativeBrowserPlugin\.java$|InAppBrowserActivity\.java$/.test(filePath)) {
+              return '调整 Android 原生浏览器与插件能力';
+            }
+            if (/cloudstream\.ts$/.test(filePath)) return '调整 CloudStream 仓库与插件导出逻辑';
+            if (/^server\.ts$/.test(filePath)) return '调整服务端请求代理与接口处理';
+            return '';
+          };
+
+          const productFiles = fileStats.filter(
+            (f) =>
+              !/\.test\.[cm]?[jt]sx?$/i.test(f.path) &&
+              !/\.(?:md|txt)$/i.test(f.path) &&
+              !/^src\/types\//.test(f.path) &&
+              !/^\.github\//.test(f.path) &&
+              f.path !== 'package-lock.json' &&
+              f.path !== 'package.json'
+          );
+
+          for (const f of productFiles) {
+            const addedText = (fileAddedText.get(f.path) || []).join('\n');
+            let matchedSignal = false;
+            for (const det of signalDetectors) {
+              if (det.test(addedText, f.path)) {
+                matchedSignal = true;
+                addEntry(det.cat, det.title, det.description, det.key);
+              }
+            }
+            if (!matchedSignal && categories.every((c) => c.items.length === 0) && f.add + f.del >= 5) {
+              const title = areaFallbackTitle(f.path);
+              if (title) addEntry('perf', title, '', `area_${title}`);
+            }
+          }
+
+          if (categories.every((c) => c.items.length === 0)) {
+            if (fileStats.some((f) => /^\.github\/workflows\//.test(f.path))) {
+              addEntry('perf', '简化 Release 更新日志并优化打包构建流程', '', 'workflow_simplify');
+            }
+          }
+
+          // Optional Gemini AI polish (strictly 3 plain-language categories, zero code/file-path clutter)
+          async function maybePolishWithGemini() {
+            if (!geminiApiKey || typeof fetch !== 'function') return null;
+            if (commits.length === 0 && productFiles.length === 0) return null;
+            const digest = {
+              commits: commits.slice(0, 12).map((c) => ({ subject: c.subject, body: c.bodyLines.slice(0, 4) })),
+              baseline: categories
+                .filter((c) => c.items.length > 0)
+                .map((c) => ({
+                  key: c.key,
+                  items: c.items.map((it) => ({ title: it.title, description: it.description })),
+                })),
+            };
+            const prompt = [
+              '请将以下版本变更整理为极简、准确的中文更新日志。',
+              '规则：',
+              '1. 仅使用 feat(✨ 新增功能)、fix(🐛 Bug 修复)、perf(⚡ 优化与改进) 这 3 个分类（空分类省略）。',
+              '2. 禁止出现文件名、代码函数名、提交哈希、修改行数等技术细节，每条用 1 句简明大白话说明功能增删、修复或优化点。',
+              '3. 仅返回 JSON：{"categories":[{"key":"feat","items":[{"title":"...","description":"..."}]}]}',
+              '',
+              JSON.stringify(digest),
+            ].join('\n');
+
+            const ac = new AbortController();
+            const timer = setTimeout(() => ac.abort(), 12000);
+            try {
+              const resp = await fetch(
+                `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiApiKey)}`,
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  signal: ac.signal,
+                  body: JSON.stringify({
+                    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+                    generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
+                  }),
+                }
+              );
+              if (!resp.ok) return null;
+              const data = await resp.json();
+              const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+              const parsed = JSON.parse(rawText);
+              if (!parsed || !Array.isArray(parsed.categories) || parsed.categories.length === 0) return null;
+              return parsed;
+            } catch {
+              return null;
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+
+          (async () => {
+            const polished = await maybePolishWithGemini();
+            let finalCategories = categories.filter((c) => c.items.length > 0);
+            if (polished) {
+              const mapped = [];
+              for (const pc of polished.categories) {
+                const def = catMap[pc.key];
+                if (!def || !Array.isArray(pc.items) || pc.items.length === 0) continue;
+                const cleanItems = pc.items
+                  .filter((it) => it && typeof it.title === 'string' && it.title.trim())
+                  .map((it) => ({
+                    title: it.title.trim(),
+                    description: typeof it.description === 'string' ? it.description.trim() : '',
+                  }));
+                if (cleanItems.length > 0) mapped.push({ key: def.key, title: def.title, items: cleanItems });
+              }
+              if (mapped.length > 0) finalCategories = mapped;
+            }
+
+            const apkDir = 'android/app/build/outputs/apk';
+            const apkFiles = [];
+            const walkApks = (dir) => {
+              if (!fs.existsSync(dir)) return;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walkApks(full);
+                else if (entry.isFile() && entry.name.endsWith('.apk')) apkFiles.push(full);
+              }
+            };
+            walkApks(apkDir);
+            apkFiles.sort();
+
+            const shaMap = new Map();
+            if (fs.existsSync('SHA256SUMS.txt')) {
+              for (const line of fs.readFileSync('SHA256SUMS.txt', 'utf8').split(/\r?\n/)) {
+                const m = line.match(/^([a-f0-9]+)\s+(.+)$/i);
+                if (m) shaMap.set(m[2].trim(), m[1].trim());
+              }
+            }
+
+            const lines = [];
+            lines.push(`## 云流源工坊 ${releaseTag}`);
+            lines.push('');
+            if (customNotes) {
+              lines.push(customNotes);
+              lines.push('');
+            }
+            lines.push(`> 版本 \`${versionName}\` (build \`${versionCode}\`) · ${signMode} · 证书 SHA-256: \`${certSha}\``);
+            lines.push('');
+
+            if (finalCategories.length === 0) {
+              lines.push('### ⚡ 优化与改进');
+              lines.push('1. 同步代码与例行构建更新。');
+              lines.push('');
+            } else {
+              for (const cat of finalCategories) {
+                lines.push(`### ${cat.title}`);
+                cat.items.forEach((item, idx) => {
+                  if (item.description && item.description !== item.title) {
+                    lines.push(`${idx + 1}. **${item.title}**：${item.description}`);
+                  } else {
+                    lines.push(`${idx + 1}. **${item.title}**`);
+                  }
+                });
+                lines.push('');
+              }
+            }
+
+            lines.push('### APK 下载与校验');
+            for (const f of apkFiles) {
+              const name = path.basename(f);
+              const sizeMb = (fs.statSync(f).size / 1048576).toFixed(2);
+              const sha = shaMap.get(name) || '未知';
+              lines.push(`- **${name}** (${sizeMb} MB) · SHA-256: \`${sha}\``);
+            }
+
+            const content = lines.join('\n') + '\n';
+            fs.writeFileSync('release-notes.md', content, 'utf8');
+            fs.writeFileSync('CHANGELOG.md', content, 'utf8');
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, content, 'utf8');
+            }
+            console.log(`Generated concise CHANGELOG.md (${finalCategories.length} categories).`);
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          NODE_CHANGELOG
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${RELEASE_TAG}"
+          RELEASE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          mapfile -t RELEASE_ASSETS < <(find android/app/build/outputs/apk -name "*.apk" -type f | sort)
+          if [ ${#RELEASE_ASSETS[@]} -eq 0 ]; then
+            echo "Error: No APK files found to publish."
+            exit 1
+          fi
+          RELEASE_ASSETS+=("CHANGELOG.md" "SHA256SUMS.txt")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，更新说明并覆盖上传 APK 与 CHANGELOG..."
+            if ! (gh release upload "$TAG" "${RELEASE_ASSETS[@]}" --clobber && gh release edit "$TAG" --title "云流源工坊 ${TAG}" --notes-file release-notes.md --latest); then
+              echo "::error::发布 GitHub Release 失败，请检查仓库 Settings → Actions → General → Workflow permissions 是否选为 Read and write permissions。"
+              exit 1
+            fi
+          else
+            echo "创建并发布新 Release ${TAG}..."
+            if ! gh release create "$TAG" "${RELEASE_ASSETS[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "云流源工坊 ${TAG}" \
+              --notes-file release-notes.md \
+              --latest; then
+              echo "::error::创建 GitHub Release 失败，请检查仓库 Settings → Actions → General → Workflow permissions 是否选为 Read and write permissions。"
+              exit 1
+            fi
+          fi
+          echo "已发布到 Releases 区域: ${RELEASE_URL}"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Release 下载地址" >> "$GITHUB_STEP_SUMMARY"
+          echo "- [云流源工坊 ${TAG}](${RELEASE_URL})" >> "$GITHUB_STEP_SUMMARY"
