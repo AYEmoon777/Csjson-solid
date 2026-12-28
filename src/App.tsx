@@ -397,7 +397,7 @@ export default function App() {
       setCrashLogCount(res.logs.length);
       setCrashUnreadCount(res.unreadCount);
       if (notifyIfNativeUnread && res.nativeUnreadCount > 0) {
-        showNotice(`检测到上次运行有 ${res.nativeUnreadCount} 条崩溃记录，可点击底部「崩溃日志」查看并复制报错代码`);
+        showNotice(`检测到上次运行有 ${res.nativeUnreadCount} 条异常/被杀记录，可点击底部「崩溃日志」查看原因`);
       }
     };
     void syncLogs(true);

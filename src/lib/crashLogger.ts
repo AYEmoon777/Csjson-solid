@@ -7,6 +7,7 @@ import {
 
 export type CrashLogSource =
   | 'native_crash'
+  | 'process_exit'
   | 'webview_crash'
   | 'react_error'
   | 'js_error'
@@ -54,7 +55,12 @@ function truncateText(text: string, maxLen: number): string {
 }
 
 function isIgnorableNoise(message: string, source: CrashLogSource): boolean {
-  if (source === 'native_crash' || source === 'react_error' || source === 'webview_crash') {
+  if (
+    source === 'native_crash' ||
+    source === 'process_exit' ||
+    source === 'react_error' ||
+    source === 'webview_crash'
+  ) {
     return false;
   }
   const low = message.toLowerCase();
@@ -313,6 +319,8 @@ export function getCrashSourceLabel(source: CrashLogSource): string {
   switch (source) {
     case 'native_crash':
       return '原生闪退';
+    case 'process_exit':
+      return '后台被杀 / 退出';
     case 'webview_crash':
       return 'WebView 崩溃';
     case 'react_error':

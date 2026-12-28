@@ -101,7 +101,7 @@ export function CrashLogModal({ open, onClose, onLogsChanged }: CrashLogModalPro
   if (!open || typeof document === 'undefined') return null;
 
   const nativeCount = logs.filter(
-    (l) => l.source === 'native_crash' || l.source === 'webview_crash'
+    (l) => l.source === 'native_crash' || l.source === 'webview_crash' || l.source === 'process_exit'
   ).length;
   const jsCount = logs.length - nativeCount;
 
@@ -197,12 +197,13 @@ export function CrashLogModal({ open, onClose, onLogsChanged }: CrashLogModalPro
             <div className="py-12 text-center space-y-1.5">
               <div className="text-sm font-medium text-slate-700">暂无崩溃记录</div>
               <p className="text-xs text-slate-400 max-w-xs mx-auto leading-relaxed">
-                若后续遇到白屏、闪退、界面异常或「应用已停止」，重启后打开此处即可复制完整报错代码。
+                已接入 Android 11+ 系统退出原因追踪（内存清理 LMK、JNI 崩溃、ANR 及划卡退出），下次重开后即可查看并复制原因。
               </p>
             </div>
           ) : (
             logs.map((entry) => {
               const isOpen = expandedId === entry.id;
+              const isProcessExit = entry.source === 'process_exit';
               const isNative =
                 entry.source === 'native_crash' || entry.source === 'webview_crash';
               const isFatal = entry.level === 'fatal' || isNative;
@@ -210,9 +211,11 @@ export function CrashLogModal({ open, onClose, onLogsChanged }: CrashLogModalPro
                 <div
                   key={entry.id}
                   className={`rounded-xl border transition-colors overflow-hidden ${
-                    isFatal
-                      ? 'border-rose-200/90 bg-rose-50/35'
-                      : 'border-slate-200 bg-white'
+                    isProcessExit
+                      ? 'border-indigo-200/90 bg-indigo-50/35'
+                      : isFatal
+                        ? 'border-rose-200/90 bg-rose-50/35'
+                        : 'border-slate-200 bg-white'
                   }`}
                 >
                   <button
@@ -224,11 +227,13 @@ export function CrashLogModal({ open, onClose, onLogsChanged }: CrashLogModalPro
                       <div className="flex items-center flex-wrap gap-1.5">
                         <span
                           className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${
-                            isNative
-                              ? 'bg-rose-600 text-white'
-                              : isFatal
-                                ? 'bg-amber-500 text-white'
-                                : 'bg-slate-200 text-slate-700'
+                            isProcessExit
+                              ? 'bg-indigo-600 text-white'
+                              : isNative
+                                ? 'bg-rose-600 text-white'
+                                : isFatal
+                                  ? 'bg-amber-500 text-white'
+                                  : 'bg-slate-200 text-slate-700'
                           }`}
                         >
                           {getCrashSourceLabel(entry.source)}

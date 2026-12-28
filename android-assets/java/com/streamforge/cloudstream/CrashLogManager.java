@@ -1,5 +1,7 @@
 package com.streamforge.cloudstream;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
@@ -13,11 +15,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.UUID;
@@ -36,14 +40,20 @@ public final class CrashLogManager {
     private static final String LOG_FILE_NAME = "sf_crash_logs_v1.json";
     private static final String PREFS_NAME = "sf_crash_meta_v1";
     private static final String KEY_UNREAD_COUNT = "unread_count";
+    private static final String KEY_LAST_EXIT_TS = "last_exit_ts_v1";
+    private static final String KEY_LAST_BREADCRUMB = "last_breadcrumb_v1";
+    private static final String KEY_LAST_BREADCRUMB_TS = "last_breadcrumb_ts_v1";
     private static final int MAX_ENTRIES = 40;
     private static final int MAX_STACK_CHARS = 12000;
     private static final int MAX_MSG_CHARS = 1000;
+    private static final int MAX_EXIT_TRACE_BYTES = 8 * 1024;
 
     private static final Object LOCK = new Object();
     private static volatile boolean sInstalled = false;
     private static volatile Context sAppContext = null;
     private static volatile Thread.UncaughtExceptionHandler sPreviousHandler = null;
+    private static volatile String sLastBreadcrumb = "";
+    private static volatile long sLastExitCheckAtMs = 0L;
 
     private CrashLogManager() {}
 
@@ -80,6 +90,209 @@ public final class CrashLogManager {
                     }
                 }
             });
+        }
+        recordHistoricalProcessExits(appCtx, true);
+    }
+
+    public static void recordLifecycleBreadcrumb(Context context, String state) {
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null || state == null) return;
+        String clean = truncate(sanitizeSecrets(state.trim()), 240);
+        if (clean.isEmpty() || clean.equals(sLastBreadcrumb)) return;
+        sLastBreadcrumb = clean;
+        try {
+            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_LAST_BREADCRUMB, clean)
+                    .putLong(KEY_LAST_BREADCRUMB_TS, System.currentTimeMillis())
+                    .apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void recordHistoricalProcessExits(Context context) {
+        recordHistoricalProcessExits(context, false);
+    }
+
+    private static void recordHistoricalProcessExits(Context context, boolean force) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        Context ctx = context != null ? context.getApplicationContext() : sAppContext;
+        if (ctx == null) return;
+        long now = System.currentTimeMillis();
+        if (!force && (now - sLastExitCheckAtMs) < 15_000L) return;
+        sLastExitCheckAtMs = now;
+        synchronized (LOCK) {
+            try {
+                ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+                if (am == null) return;
+                List<ApplicationExitInfo> reasons = am.getHistoricalProcessExitReasons(ctx.getPackageName(), 0, 8);
+                if (reasons == null || reasons.isEmpty()) return;
+
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                long lastSeenTs = prefs.getLong(KEY_LAST_EXIT_TS, 0L);
+                String lastBreadcrumb = prefs.getString(KEY_LAST_BREADCRUMB, "");
+                long lastBreadcrumbTs = prefs.getLong(KEY_LAST_BREADCRUMB_TS, 0L);
+                long maxTs = lastSeenTs;
+                boolean addedAny = false;
+
+                // Process oldest -> newest so newest appears on top
+                for (int i = reasons.size() - 1; i >= 0; i--) {
+                    ApplicationExitInfo info = reasons.get(i);
+                    if (info == null) continue;
+                    long ts = info.getTimestamp();
+                    if (ts <= lastSeenTs) continue;
+                    if (ts > maxTs) maxTs = ts;
+
+                    int reason = info.getReason();
+                    if (reason == ApplicationExitInfo.REASON_EXIT_SELF && info.getStatus() == 0) {
+                        continue;
+                    }
+                    // Skip routine app-update / package-state kills (API 34: 15=PACKAGE_STATE_CHANGE, 16=PACKAGE_UPDATED)
+                    if (reason == 15 || reason == 16) {
+                        continue;
+                    }
+
+                    String reasonZh = formatExitReasonZh(reason);
+                    String importanceZh = formatImportanceZh(info.getImportance());
+                    long pssMb = Math.round(info.getPss() / 1024.0);
+                    long rssMb = Math.round(info.getRss() / 1024.0);
+                    boolean abnormal = isAbnormalExitReason(reason);
+
+                    StringBuilder msg = new StringBuilder();
+                    msg.append(reasonZh);
+                    if (pssMb > 0 || rssMb > 0) {
+                        msg.append(" · 内存 PSS ").append(pssMb).append("MB / RSS ").append(rssMb).append("MB");
+                    }
+                    if (!importanceZh.isEmpty()) {
+                        msg.append(" · 进程状态: ").append(importanceZh);
+                    }
+                    String desc = info.getDescription();
+                    if (desc != null && !desc.trim().isEmpty()) {
+                        msg.append(" · ").append(desc.trim());
+                    }
+
+                    StringBuilder details = new StringBuilder();
+                    details.append("exitReason=").append(reason).append(" (").append(reasonZh).append(")\n");
+                    details.append("status=").append(info.getStatus()).append(" · importance=").append(info.getImportance()).append(" (").append(importanceZh).append(")\n");
+                    details.append("pssKB=").append(info.getPss()).append(" · rssKB=").append(info.getRss()).append(" · pid=").append(info.getPid()).append("\n");
+                    if (!lastBreadcrumb.isEmpty() && lastBreadcrumbTs > 0L && Math.abs(ts - lastBreadcrumbTs) <= 6L * 3600_000L) {
+                        details.append("lastState=").append(lastBreadcrumb).append(" (@").append(formatIsoMs(lastBreadcrumbTs)).append(")\n");
+                    }
+                    String trace = readExitTraceSafe(info);
+                    if (!trace.isEmpty()) {
+                        details.append("\n").append(trace);
+                    }
+
+                    recordEntryAtUnsafe(
+                            ctx,
+                            "process_exit",
+                            abnormal ? "fatal" : "error",
+                            reasonZh,
+                            msg.toString(),
+                            details.toString(),
+                            "system-exit",
+                            ts,
+                            abnormal
+                    );
+                    addedAny = true;
+                }
+
+                if (maxTs > lastSeenTs || addedAny) {
+                    prefs.edit().putLong(KEY_LAST_EXIT_TS, maxTs).commit();
+                }
+            } catch (Throwable ignored) {
+                // Never break startup if OEM ROM restricts exit info
+            }
+        }
+    }
+
+    private static String readExitTraceSafe(ApplicationExitInfo info) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || info == null) return "";
+        InputStream in = null;
+        try {
+            in = info.getTraceInputStream();
+            if (in == null) return "";
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int total = 0;
+            int n;
+            while (total < MAX_EXIT_TRACE_BYTES && (n = in.read(buf, 0, Math.min(buf.length, MAX_EXIT_TRACE_BYTES - total))) >= 0) {
+                if (n == 0) continue;
+                bos.write(buf, 0, n);
+                total += n;
+            }
+            return bos.toString(StandardCharsets.UTF_8.name()).trim();
+        } catch (Throwable ignored) {
+            return "";
+        } finally {
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean isAbnormalExitReason(int reason) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false;
+        return reason == ApplicationExitInfo.REASON_LOW_MEMORY
+                || reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+                || reason == ApplicationExitInfo.REASON_CRASH
+                || reason == ApplicationExitInfo.REASON_ANR
+                || reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE
+                || reason == ApplicationExitInfo.REASON_INITIALIZATION_FAILURE
+                || reason == ApplicationExitInfo.REASON_UNKNOWN;
+    }
+
+    private static String formatExitReasonZh(int reason) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return "系统退出";
+        switch (reason) {
+            case ApplicationExitInfo.REASON_LOW_MEMORY:
+                return "系统内存不足清理 (LMK)";
+            case ApplicationExitInfo.REASON_CRASH_NATIVE:
+                return "原生底层崩溃 (SIGSEGV/JNI)";
+            case ApplicationExitInfo.REASON_CRASH:
+                return "Java 异常闪退";
+            case ApplicationExitInfo.REASON_ANR:
+                return "应用无响应 (ANR)";
+            case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE:
+                return "后台资源占用超限被杀";
+            case ApplicationExitInfo.REASON_USER_REQUESTED:
+                return "划卡/用户手动关闭";
+            case ApplicationExitInfo.REASON_USER_STOPPED:
+                return "系统强停/用户停止";
+            case ApplicationExitInfo.REASON_SIGNALED:
+                return "收到系统终止信号 (SIGKILL/SIGTERM)";
+            case ApplicationExitInfo.REASON_PERMISSION_CHANGE:
+                return "权限变更导致重启";
+            case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE:
+                return "启动初始化失败";
+            case ApplicationExitInfo.REASON_DEPENDENCY_DIED:
+                return "依赖进程退出";
+            case ApplicationExitInfo.REASON_OTHER:
+                return "系统其他原因清理";
+            default:
+                return "未知系统退出 (code=" + reason + ")";
+        }
+    }
+
+    private static String formatImportanceZh(int importance) {
+        switch (importance) {
+            case ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND:
+                return "前台运行";
+            case ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE:
+                return "前台服务(悬浮播放)";
+            case ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE:
+                return "可见窗口";
+            case ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE:
+                return "可感知后台";
+            case ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE:
+                return "普通后台服务";
+            case ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED:
+                return "后台缓存进程";
+            default:
+                return "importance=" + importance;
         }
     }
 
@@ -140,44 +353,71 @@ public final class CrashLogManager {
         Context ctx = context != null ? context.getApplicationContext() : sAppContext;
         if (ctx == null) return;
         synchronized (LOCK) {
-            try {
-                JSONArray existing = readArrayUnsafe(ctx);
-                JSONObject entry = new JSONObject();
-                entry.put("id", "an-" + System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 6));
-                entry.put("timestamp", formatIsoNow());
-                entry.put("timestampMs", System.currentTimeMillis());
-                entry.put("source", source != null && !source.isEmpty() ? source : "native_crash");
-                entry.put("level", level != null && !level.isEmpty() ? level : "fatal");
-                entry.put("title", truncate(sanitizeSecrets(title), 160));
-                entry.put("message", truncate(sanitizeSecrets(message), MAX_MSG_CHARS));
-                entry.put("stack", truncate(sanitizeSecrets(stack), MAX_STACK_CHARS));
-                entry.put("thread", threadName != null ? threadName : Thread.currentThread().getName());
-                entry.put("device", buildDeviceSummary());
-                entry.put("appVersion", getAppVersion(ctx));
+            recordEntryAtUnsafe(
+                    ctx,
+                    source,
+                    level,
+                    title,
+                    message,
+                    stack,
+                    threadName,
+                    System.currentTimeMillis(),
+                    "fatal".equalsIgnoreCase(level)
+                            || "native_crash".equalsIgnoreCase(source)
+                            || "webview_crash".equalsIgnoreCase(source)
+            );
+        }
+    }
 
-                JSONArray next = new JSONArray();
-                next.put(entry);
-                int limit = Math.min(existing.length(), MAX_ENTRIES - 1);
-                for (int i = 0; i < limit; i++) {
-                    JSONObject item = existing.optJSONObject(i);
-                    if (item != null) next.put(item);
-                }
+    private static void recordEntryAtUnsafe(
+            Context ctx,
+            String source,
+            String level,
+            String title,
+            String message,
+            String stack,
+            String threadName,
+            long timestampMs,
+            boolean bumpUnread
+    ) {
+        try {
+            JSONArray existing = readArrayUnsafe(ctx);
+            JSONObject entry = new JSONObject();
+            entry.put("id", "an-" + timestampMs + "-" + UUID.randomUUID().toString().substring(0, 6));
+            entry.put("timestamp", formatIsoMs(timestampMs));
+            entry.put("timestampMs", timestampMs);
+            entry.put("source", source != null && !source.isEmpty() ? source : "native_crash");
+            entry.put("level", level != null && !level.isEmpty() ? level : "fatal");
+            entry.put("title", truncate(sanitizeSecrets(title), 160));
+            entry.put("message", truncate(sanitizeSecrets(message), MAX_MSG_CHARS));
+            entry.put("stack", truncate(sanitizeSecrets(stack), MAX_STACK_CHARS));
+            entry.put("thread", threadName != null ? threadName : Thread.currentThread().getName());
+            entry.put("device", buildDeviceSummary());
+            entry.put("appVersion", getAppVersion(ctx));
 
-                writeArrayUnsafe(ctx, next);
-                if ("fatal".equalsIgnoreCase(level) || "native_crash".equalsIgnoreCase(source) || "webview_crash".equalsIgnoreCase(source)) {
-                    SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                    int cur = prefs.getInt(KEY_UNREAD_COUNT, 0);
-                    prefs.edit().putInt(KEY_UNREAD_COUNT, Math.min(99, cur + 1)).commit();
-                }
-            } catch (Throwable ignored) {
-                // Swallow to avoid secondary crash loops
+            JSONArray next = new JSONArray();
+            next.put(entry);
+            int limit = Math.min(existing.length(), MAX_ENTRIES - 1);
+            for (int i = 0; i < limit; i++) {
+                JSONObject item = existing.optJSONObject(i);
+                if (item != null) next.put(item);
             }
+
+            writeArrayUnsafe(ctx, next);
+            if (bumpUnread) {
+                SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                int cur = prefs.getInt(KEY_UNREAD_COUNT, 0);
+                prefs.edit().putInt(KEY_UNREAD_COUNT, Math.min(99, cur + 1)).commit();
+            }
+        } catch (Throwable ignored) {
+            // Swallow to avoid secondary crash loops
         }
     }
 
     public static JSONArray getLogs(Context context) {
         Context ctx = context != null ? context.getApplicationContext() : sAppContext;
         if (ctx == null) return new JSONArray();
+        recordHistoricalProcessExits(ctx, false);
         synchronized (LOCK) {
             return readArrayUnsafe(ctx);
         }
@@ -309,9 +549,9 @@ public final class CrashLogManager {
         return s.substring(0, maxLen) + "\n...[truncated]";
     }
 
-    private static String formatIsoNow() {
+    private static String formatIsoMs(long timestampMs) {
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
         sdf.setTimeZone(TimeZone.getTimeZone("UTC"));
-        return sdf.format(new Date());
+        return sdf.format(new Date(timestampMs));
     }
 }

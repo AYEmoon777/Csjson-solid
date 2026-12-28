@@ -925,9 +925,11 @@ public class FloatingPipService extends Service {
         }
     };
 
-    private static final int PROXY_CACHE_MAX_ENTRIES = 10;
-    private static final int PROXY_CACHE_MAX_ENTRY_BYTES = 3584 * 1024;
-    private static final long PROXY_CACHE_MAX_TOTAL_BYTES = 18L * 1024L * 1024L;
+    private static final int PROXY_CACHE_MAX_ENTRIES = 8;
+    private static final int PROXY_CACHE_MAX_ENTRY_BYTES = 2048 * 1024;
+    private static final long PROXY_CACHE_MAX_TOTAL_BYTES = 8L * 1024L * 1024L;
+    private volatile long lastTrimLogAtMs = 0L;
+    private volatile String lastLoggedBreadcrumb = "";
     private static final class ProxyCacheEntry {
         final byte[] data;
         final long expiresAtMs;
@@ -1084,9 +1086,91 @@ public class FloatingPipService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        CrashLogManager.install(this);
         sInstance = this;
         windowManager = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
         createNotificationChannel();
+        CrashLogManager.recordLifecycleBreadcrumb(this, "pip_service_created");
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (sRunning && !isDismissing) {
+            CrashLogManager.recordLifecycleBreadcrumb(
+                    this,
+                    "task_removed mode=" + (isDockedMode ? "docked" : "overlay") + " playing=" + sPlaying
+            );
+            promoteToForeground();
+            if (isDockedMode) {
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (sRunning && !isDismissing && isDockedMode) {
+                            switchToMode(MODE_OVERLAY, 0, false);
+                        }
+                    }
+                });
+            }
+            refreshNotificationNow();
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW
+                || level == TRIM_MEMORY_BACKGROUND
+                || level == TRIM_MEMORY_MODERATE
+                || level == TRIM_MEMORY_COMPLETE) {
+            clearProxyResponseCache();
+        }
+        if (level >= TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
+            if (shadowSubtitlePlayer != null) {
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (shadowSubtitlePlayer != null) {
+                            releaseShadowSubtitlePlayer();
+                            if (subtitleEngine != null) {
+                                subtitleEngine.setLookAheadActive(false);
+                            }
+                        }
+                    }
+                });
+            }
+            long now = System.currentTimeMillis();
+            if (now - lastTrimLogAtMs > 60_000L && sRunning) {
+                lastTrimLogAtMs = now;
+                CrashLogManager.recordLifecycleBreadcrumb(
+                        this,
+                        "trim_memory level=" + level + " mode=" + (isDockedMode ? "docked" : "overlay") + " sub=" + sSubtitleEnabled
+                );
+            }
+        }
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        clearProxyResponseCache();
+        if (shadowSubtitlePlayer != null) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    releaseShadowSubtitlePlayer();
+                    if (subtitleEngine != null) {
+                        subtitleEngine.setLookAheadActive(false);
+                    }
+                }
+            });
+        }
+        if (sRunning) {
+            CrashLogManager.recordLifecycleBreadcrumb(
+                    this,
+                    "on_low_memory mode=" + (isDockedMode ? "docked" : "overlay") + " playing=" + sPlaying
+            );
+        }
     }
 
     @Override
@@ -3566,13 +3650,20 @@ public class FloatingPipService extends Service {
         try {
             Notification notification = buildPlayerNotification();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                try {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } catch (Throwable typedErr) {
+                    CrashLogManager.recordThrowable(this, "native_crash", "error", "startForegroundTypedFailed", typedErr, Thread.currentThread().getName());
+                    startForeground(NOTIFICATION_ID, notification);
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
             foregroundStarted = true;
             lastNotificationUpdateAtMs = System.currentTimeMillis();
-        } catch (Exception ignored) {
+        } catch (Throwable t) {
+            foregroundStarted = false;
+            CrashLogManager.recordThrowable(this, "native_crash", "fatal", "startForegroundFailed", t, Thread.currentThread().getName());
         }
     }
 
@@ -3599,6 +3690,15 @@ public class FloatingPipService extends Service {
         if (!fp.equals(lastNotificationFingerprint) && (now - lastNotificationUpdateAtMs) >= 1800L) {
             lastNotificationFingerprint = fp;
             refreshNotificationNow();
+        }
+        String bc = (isDockedMode ? "docked" : "overlay")
+                + "_" + (sPlaying ? "playing" : "paused")
+                + " " + buildQualityFormatBadge()
+                + " sub=" + (sSubtitleEnabled ? "on" : "off")
+                + " fg=" + (foregroundStarted ? "1" : "0");
+        if (!bc.equals(lastLoggedBreadcrumb)) {
+            lastLoggedBreadcrumb = bc;
+            CrashLogManager.recordLifecycleBreadcrumb(this, bc);
         }
     }
 
@@ -4888,14 +4988,16 @@ public class FloatingPipService extends Service {
                 }
             };
 
-            // Fast-start LoadControl: prevents 5-second (15-25MB) post-seek rebuffer stalls on multi-GB direct MP4s!
+            // Fast-start memory-bounded LoadControl: keeps floating playback lean on Android 11 RAM budgets
             DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                     .setBufferDurationsMs(
                             8000,   // minBufferMs
-                            24000,  // maxBufferMs
+                            20000,  // maxBufferMs
                             1000,   // bufferForPlaybackMs
                             1500    // bufferForPlaybackAfterRebufferMs
                     )
+                    .setTargetBufferBytes(16 * 1024 * 1024)
+                    .setPrioritizeTimeOverSizeThresholds(false)
                     .build();
 
             // handleAudioFocus = false -> 100% independent audio focus!
@@ -4903,6 +5005,10 @@ public class FloatingPipService extends Service {
                     .setLoadControl(loadControl)
                     .setAudioAttributes(audioAttrs, false)
                     .build();
+            try {
+                player.setWakeMode(C.WAKE_MODE_NETWORK);
+            } catch (Throwable ignored) {
+            }
             // On direct multi-GB MP4s, snap seeks to closest keyframe so warmup/handoff & scrubbing are instant
             player.setSeekParameters(isHls ? SeekParameters.DEFAULT : SeekParameters.CLOSEST_SYNC);
             if (subtitleEngine != null) {
@@ -5086,6 +5192,14 @@ public class FloatingPipService extends Service {
                     sReady = false;
                     sPlaying = false;
                     sBuffering = false;
+                    CrashLogManager.recordThrowable(
+                            FloatingPipService.this,
+                            "native_crash",
+                            "error",
+                            "ExoPlayer: " + codeName,
+                            error,
+                            Thread.currentThread().getName()
+                    );
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
@@ -6028,6 +6142,12 @@ public class FloatingPipService extends Service {
 
     @Override
     public void onDestroy() {
+        if (sRunning && !isDismissing) {
+            CrashLogManager.recordLifecycleBreadcrumb(
+                    this,
+                    "unexpected_destroy mode=" + (isDockedMode ? "docked" : "overlay") + " playing=" + sPlaying + " fg=" + foregroundStarted
+            );
+        }
         isWarmingUp = false;
         sWarmingUp = false;
         sInstance = null;

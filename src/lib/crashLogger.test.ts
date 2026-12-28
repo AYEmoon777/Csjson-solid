@@ -76,6 +76,18 @@ describe('crashLogger', () => {
       assert.ok(report.includes('界面崩溃'));
       assert.ok(report.includes('Pixel · Android 11'));
       assert.ok(report.includes('VideoDetailDrawer'));
+
+      const exitEntry = recordCrashLog({
+        source: 'process_exit',
+        level: 'fatal',
+        title: '系统内存不足清理 (LMK)',
+        message: '系统内存不足清理 (LMK) · 内存 PSS 420MB / RSS 560MB · 进程状态: 前台服务(悬浮播放)',
+        stack: 'exitReason=3\nlastState=overlay_playing 1080P HLS sub=on fg=1',
+      });
+      assert.ok(exitEntry);
+      const exitReport = formatCrashLogsForShare([exitEntry]);
+      assert.ok(exitReport.includes('后台被杀 / 退出'));
+      assert.ok(exitReport.includes('LMK'));
     } finally {
       if (prevWindow === undefined) {
         delete (globalThis as { window?: unknown }).window;
