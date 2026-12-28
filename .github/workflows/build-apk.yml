@@ -531,7 +531,7 @@ jobs:
             cp -r android-assets/kotlin/* android/app/src/main/java/
             echo "Copied Jetpack Compose Material 3 Kotlin sources into android/app/src/main/java/"
           fi
-          node -e '
+          node << 'STREAMFORGE_PATCH_EOF'
             const fs = require("fs");
             const manifestPath = "android/app/src/main/AndroidManifest.xml";
             let xml = fs.readFileSync(manifestPath, "utf8");
@@ -557,8 +557,8 @@ jobs:
               xml = xml.replace("</application>", `${serviceTag}    </application>`);
             } else if (!xml.includes("android:stopWithTask")) {
               xml = xml.replace(
-                'android:name=".FloatingPipService"',
-                'android:name=".FloatingPipService" android:stopWithTask="false"'
+                "android:name=\".FloatingPipService\"",
+                "android:name=\".FloatingPipService\" android:stopWithTask=\"false\""
               );
             }
             if (!xml.includes("com.google.android.gms.version")) {
@@ -764,7 +764,7 @@ jobs:
               console.error("Missing Filesystem or Share plugin in capacitor.plugins.json");
               process.exit(1);
             }
-          '
+          STREAMFORGE_PATCH_EOF
           chmod +x android/gradlew
 
       - name: Restore cached debug keystore

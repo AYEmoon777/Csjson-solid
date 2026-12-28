@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -415,10 +416,24 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(openAsrJava.includes('getLibraryLoadError'));
   assert.ok(kirinkiJava.includes('getLibraryLoadError'));
 
-  // Validate inline node -e '...' Gradle/Manifest patch script parses cleanly as JS without unescaped single quotes
-  const nodeScriptMatch = buildApkYml.match(/node -e '([\s\S]*?)'\n\s*chmod \+x android\/gradlew/);
-  assert.ok(nodeScriptMatch, 'Expected inline node -e Gradle/Manifest patch script in build-apk.yml');
+  // Validate inline node heredoc Gradle/Manifest patch script parses cleanly as JS and bash -n passes
+  const nodeScriptMatch = buildApkYml.match(
+    /node << 'STREAMFORGE_PATCH_EOF'\n([\s\S]*?)\n          STREAMFORGE_PATCH_EOF\n\s*chmod \+x android\/gradlew/
+  );
+  assert.ok(nodeScriptMatch, 'Expected STREAMFORGE_PATCH_EOF heredoc Gradle/Manifest patch script in build-apk.yml');
   assert.doesNotThrow(() => new Function(nodeScriptMatch[1]), 'Inline Gradle patch JS failed syntax check');
+  const syncStepMatch = buildApkYml.match(
+    /- name: Generate and sync Android Gradle project[\s\S]*?run: \|\n([\s\S]*?)\n\s*- name: Restore cached debug keystore/
+  );
+  assert.ok(syncStepMatch, 'Expected Generate and sync Android Gradle project step in build-apk.yml');
+  const strippedSyncScript = syncStepMatch[1]
+    .split('\n')
+    .map((line) => line.replace(/^          /, ''))
+    .join('\n');
+  assert.doesNotThrow(
+    () => execFileSync('bash', ['-n'], { input: strippedSyncScript, encoding: 'utf8' }),
+    'Generate and sync Android Gradle project bash syntax check failed'
+  );
 
   const exportModelsYml = fs.readFileSync(
     path.join(root, '.github/workflows/export-sensevoice-models.yml'),
