@@ -4071,32 +4071,40 @@ public class NativeBrowserPlugin extends Plugin {
             call.reject("Context unavailable");
             return;
         }
-        Intent intent = new Intent(ctx, NativeAsrControlActivity.class);
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_MODEL,
-                LiveSubtitleEngine.normalizeLocalModel(
-                        call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
-                )
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_PRECISION,
-                call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8)
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_OPENASR_QUANT,
-                OpenAsrLocalRecognizer.normalizeQuant(
-                        call.getString("openAsrQuant", OpenAsrLocalRecognizer.QUANT_Q4_K)
-                )
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_SYNC_OFFSET_MS,
-                call.getInt("syncOffsetMs", 0)
-        );
-        intent.putExtra(
-                NativeAsrControlActivity.EXTRA_GITHUB_REPO,
-                call.getString("githubRepo", "")
-        );
-        startActivityForResult(call, intent, "handleNativeAsrControlResult");
+        try {
+            Intent intent = new Intent(ctx, NativeAsrControlActivity.class);
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_ENABLED,
+                    call.getBoolean("enabled", FloatingPipService.isSubtitleEnabled())
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_MODEL,
+                    LiveSubtitleEngine.normalizeLocalModel(
+                            call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
+                    )
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_PRECISION,
+                    call.getString("precision", SherpaLocalRecognizer.PRECISION_INT8)
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_OPENASR_QUANT,
+                    OpenAsrLocalRecognizer.normalizeQuant(
+                            call.getString("openAsrQuant", OpenAsrLocalRecognizer.QUANT_Q4_K)
+                    )
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_SYNC_OFFSET_MS,
+                    call.getInt("syncOffsetMs", 0)
+            );
+            intent.putExtra(
+                    NativeAsrControlActivity.EXTRA_GITHUB_REPO,
+                    call.getString("githubRepo", "")
+            );
+            startActivityForResult(call, intent, "handleNativeAsrControlResult");
+        } catch (Throwable t) {
+            call.reject("Failed to open M3 native panel: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+        }
     }
 
     @ActivityCallback
@@ -4112,6 +4120,12 @@ public class NativeBrowserPlugin extends Plugin {
         }
         Intent data = result.getData();
         ret.put("updated", true);
+        if (data.hasExtra(NativeAsrControlActivity.RESULT_ENABLED)) {
+            ret.put("enabled", data.getBooleanExtra(NativeAsrControlActivity.RESULT_ENABLED, true));
+        }
+        if (data.hasExtra(NativeAsrControlActivity.RESULT_OPEN_WEB_STYLE)) {
+            ret.put("openWebStyle", data.getBooleanExtra(NativeAsrControlActivity.RESULT_OPEN_WEB_STYLE, false));
+        }
         ret.put(
                 "model",
                 LiveSubtitleEngine.normalizeLocalModel(

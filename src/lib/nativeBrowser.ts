@@ -375,6 +375,7 @@ interface NativeBrowserPluginInterface {
     lowRamForFp32?: boolean;
   } | null>;
   openNativeAsrControl?: (options?: {
+    enabled?: boolean;
     model?: SubtitleLocalModel;
     precision?: SenseVoicePrecision;
     openAsrQuant?: OpenAsrQuant;
@@ -382,6 +383,8 @@ interface NativeBrowserPluginInterface {
     githubRepo?: string;
   }) => Promise<{
     updated?: boolean;
+    enabled?: boolean;
+    openWebStyle?: boolean;
     model?: SubtitleLocalModel;
     precision?: SenseVoicePrecision;
     openAsrQuant?: OpenAsrQuant;
@@ -2166,6 +2169,8 @@ export async function manageNativeSubtitleModel(
 
 export interface NativeAsrControlResult {
   updated: boolean;
+  enabled?: boolean;
+  openWebStyle?: boolean;
   model?: SubtitleLocalModel;
   precision?: SenseVoicePrecision;
   openAsrQuant?: OpenAsrQuant;
@@ -2178,6 +2183,7 @@ export function isNativeAsrControlAvailable(): boolean {
 }
 
 export async function openNativeAsrControlPanel(options?: {
+  enabled?: boolean;
   model?: SubtitleLocalModel;
   precision?: SenseVoicePrecision;
   openAsrQuant?: OpenAsrQuant;
@@ -2190,6 +2196,7 @@ export async function openNativeAsrControlPanel(options?: {
   }
   try {
     const res = await plugin.openNativeAsrControl({
+      ...(typeof options?.enabled === 'boolean' ? { enabled: options.enabled } : {}),
       ...(options?.model ? { model: options.model } : {}),
       ...(options?.precision ? { precision: options.precision } : {}),
       ...(options?.openAsrQuant ? { openAsrQuant: options.openAsrQuant } : {}),
@@ -2199,6 +2206,8 @@ export async function openNativeAsrControlPanel(options?: {
     if (!res) return null;
     return {
       updated: Boolean(res.updated),
+      ...(typeof res.enabled === 'boolean' ? { enabled: res.enabled } : {}),
+      ...(typeof res.openWebStyle === 'boolean' ? { openWebStyle: res.openWebStyle } : {}),
       ...(res.model ? { model: res.model } : {}),
       ...(res.precision ? { precision: res.precision } : {}),
       ...(res.openAsrQuant ? { openAsrQuant: res.openAsrQuant } : {}),

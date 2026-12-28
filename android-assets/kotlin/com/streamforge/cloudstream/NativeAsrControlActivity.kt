@@ -38,6 +38,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -58,7 +59,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 /**
@@ -69,12 +72,15 @@ import kotlin.math.roundToInt
 class NativeAsrControlActivity : ComponentActivity() {
 
     companion object {
+        const val EXTRA_ENABLED = "enabled"
         const val EXTRA_MODEL = "model"
         const val EXTRA_PRECISION = "precision"
         const val EXTRA_OPENASR_QUANT = "openAsrQuant"
         const val EXTRA_SYNC_OFFSET_MS = "syncOffsetMs"
         const val EXTRA_GITHUB_REPO = "githubRepo"
 
+        const val RESULT_ENABLED = "enabled"
+        const val RESULT_OPEN_WEB_STYLE = "openWebStyle"
         const val RESULT_MODEL = "model"
         const val RESULT_PRECISION = "precision"
         const val RESULT_OPENASR_QUANT = "openAsrQuant"
@@ -84,6 +90,7 @@ class NativeAsrControlActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val initialEnabled = intent.getBooleanExtra(EXTRA_ENABLED, false)
         val initialModel = LiveSubtitleEngine.normalizeLocalModel(
             intent.getStringExtra(EXTRA_MODEL) ?: LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE
         )
@@ -99,13 +106,16 @@ class NativeAsrControlActivity : ComponentActivity() {
         setContent {
             StreamForgeM3Theme {
                 NativeAsrControlScreen(
+                    initialEnabled = initialEnabled,
                     initialModel = initialModel,
                     initialPrecision = initialPrecision,
                     initialQuant = initialQuant,
                     initialOffsetMs = initialOffsetMs,
                     githubRepo = githubRepo,
-                    onApplyAndClose = { model, precision, quant, offsetMs ->
+                    onApplyAndClose = { enabled, openWebStyle, model, precision, quant, offsetMs ->
                         val result = Intent().apply {
+                            putExtra(RESULT_ENABLED, enabled)
+                            putExtra(RESULT_OPEN_WEB_STYLE, openWebStyle)
                             putExtra(RESULT_MODEL, model)
                             putExtra(RESULT_PRECISION, precision)
                             putExtra(RESULT_OPENASR_QUANT, quant)
@@ -163,108 +173,161 @@ private data class NativeAsrSnapshot(
     val tinyInferMs: Long,
 )
 
+private fun safeReadNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSnapshot {
+    return try {
+        readNativeAsrSnapshot(ctx)
+    } catch (_: Throwable) {
+        NativeAsrSnapshot(
+            ramMb = 0L,
+            primaryAbi = "unknown",
+            sherpaAvailable = false,
+            sherpaInt8Ready = false,
+            sherpaFp32Ready = false,
+            sherpaInt8Mb = 0L,
+            sherpaFp32Mb = 0L,
+            animeInt8Ready = false,
+            animeFp32Ready = false,
+            animeInt8Mb = 0L,
+            animeFp32Mb = 0L,
+            sherpaDownloading = false,
+            sherpaProgress = 0,
+            sherpaStatus = "",
+            sherpaProvider = "",
+            sherpaThreads = 0,
+            sherpaInferMs = 0,
+            openAsrAvailable = false,
+            openAsrLoadError = "",
+            openAsrQ4Ready = false,
+            openAsrQ8Ready = false,
+            openAsrFp16Ready = false,
+            openAsrQ4Mb = 0L,
+            openAsrQ8Mb = 0L,
+            openAsrFp16Mb = 0L,
+            openAsrDownloading = false,
+            openAsrProgress = 0,
+            openAsrStatus = "",
+            openAsrArch = "",
+            openAsrThreads = 0,
+            openAsrInferMs = 0,
+            tinyAvailable = false,
+            tinyReady = false,
+            tinyMb = 0L,
+            tinyDownloading = false,
+            tinyProgress = 0,
+            tinyStatus = "",
+            tinyArch = "",
+            tinyThreads = 0,
+            tinyInferMs = 0L,
+        )
+    }
+}
+
 private fun readNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSnapshot {
     val mb = 1024L * 1024L
     val abis = Build.SUPPORTED_ABIS
     val primaryAbi = if (abis != null && abis.isNotEmpty()) abis[0] else "unknown"
     return NativeAsrSnapshot(
-        ramMb = SherpaLocalRecognizer.getDeviceTotalRamMb(ctx),
+        ramMb = try { SherpaLocalRecognizer.getDeviceTotalRamMb(ctx) } catch (_: Throwable) { 0L },
         primaryAbi = primaryAbi,
-        sherpaAvailable = SherpaLocalRecognizer.isLibraryAvailable(),
-        sherpaInt8Ready = SherpaLocalRecognizer.isModelDownloaded(
+        sherpaAvailable = try { SherpaLocalRecognizer.isLibraryAvailable() } catch (_: Throwable) { false },
+        sherpaInt8Ready = try { SherpaLocalRecognizer.isModelDownloaded(
             ctx,
             SherpaLocalRecognizer.PRECISION_INT8,
             SherpaLocalRecognizer.VARIANT_OFFICIAL,
-        ),
-        sherpaFp32Ready = SherpaLocalRecognizer.isModelDownloaded(
+        ) } catch (_: Throwable) { false },
+        sherpaFp32Ready = try { SherpaLocalRecognizer.isModelDownloaded(
             ctx,
             SherpaLocalRecognizer.PRECISION_FP32,
             SherpaLocalRecognizer.VARIANT_OFFICIAL,
-        ),
-        sherpaInt8Mb = SherpaLocalRecognizer.getDownloadedSizeBytes(
+        ) } catch (_: Throwable) { false },
+        sherpaInt8Mb = try { SherpaLocalRecognizer.getDownloadedSizeBytes(
             ctx,
             SherpaLocalRecognizer.PRECISION_INT8,
             SherpaLocalRecognizer.VARIANT_OFFICIAL,
-        ) / mb,
-        sherpaFp32Mb = SherpaLocalRecognizer.getDownloadedSizeBytes(
+        ) / mb } catch (_: Throwable) { 0L },
+        sherpaFp32Mb = try { SherpaLocalRecognizer.getDownloadedSizeBytes(
             ctx,
             SherpaLocalRecognizer.PRECISION_FP32,
             SherpaLocalRecognizer.VARIANT_OFFICIAL,
-        ) / mb,
-        animeInt8Ready = SherpaLocalRecognizer.isModelDownloaded(
+        ) / mb } catch (_: Throwable) { 0L },
+        animeInt8Ready = try { SherpaLocalRecognizer.isModelDownloaded(
             ctx,
             SherpaLocalRecognizer.PRECISION_INT8,
             SherpaLocalRecognizer.VARIANT_ANIME_JA,
-        ),
-        animeFp32Ready = SherpaLocalRecognizer.isModelDownloaded(
+        ) } catch (_: Throwable) { false },
+        animeFp32Ready = try { SherpaLocalRecognizer.isModelDownloaded(
             ctx,
             SherpaLocalRecognizer.PRECISION_FP32,
             SherpaLocalRecognizer.VARIANT_ANIME_JA,
-        ),
-        animeInt8Mb = SherpaLocalRecognizer.getDownloadedSizeBytes(
+        ) } catch (_: Throwable) { false },
+        animeInt8Mb = try { SherpaLocalRecognizer.getDownloadedSizeBytes(
             ctx,
             SherpaLocalRecognizer.PRECISION_INT8,
             SherpaLocalRecognizer.VARIANT_ANIME_JA,
-        ) / mb,
-        animeFp32Mb = SherpaLocalRecognizer.getDownloadedSizeBytes(
+        ) / mb } catch (_: Throwable) { 0L },
+        animeFp32Mb = try { SherpaLocalRecognizer.getDownloadedSizeBytes(
             ctx,
             SherpaLocalRecognizer.PRECISION_FP32,
             SherpaLocalRecognizer.VARIANT_ANIME_JA,
-        ) / mb,
-        sherpaDownloading = SherpaLocalRecognizer.isDownloading(),
-        sherpaProgress = SherpaLocalRecognizer.getDownloadProgress(),
-        sherpaStatus = SherpaLocalRecognizer.getDownloadStatus() ?: "",
-        sherpaProvider = SherpaLocalRecognizer.getLastActiveProvider() ?: "",
-        sherpaThreads = SherpaLocalRecognizer.getLastActiveThreads(),
-        sherpaInferMs = SherpaLocalRecognizer.getLastInferMsStatic(),
-        openAsrAvailable = OpenAsrLocalRecognizer.isLibraryAvailable(),
-        openAsrLoadError = OpenAsrLocalRecognizer.getLibraryLoadError() ?: "",
-        openAsrQ4Ready = OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K),
-        openAsrQ8Ready = OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0),
-        openAsrFp16Ready = OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_FP16),
-        openAsrQ4Mb = OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K) / mb,
-        openAsrQ8Mb = OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0) / mb,
-        openAsrFp16Mb = OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_FP16) / mb,
-        openAsrDownloading = OpenAsrLocalRecognizer.isDownloading(),
-        openAsrProgress = OpenAsrLocalRecognizer.getDownloadProgress(),
-        openAsrStatus = OpenAsrLocalRecognizer.getDownloadStatus() ?: "",
-        openAsrArch = OpenAsrLocalRecognizer.getLastRuntimeArch() ?: "",
-        openAsrThreads = OpenAsrLocalRecognizer.getLastActiveThreads(),
-        openAsrInferMs = OpenAsrLocalRecognizer.getLastInferMsStatic(),
-        tinyAvailable = TinyAsrLocalRecognizer.isLibraryAvailable(),
-        tinyReady = TinyAsrLocalRecognizer.isModelDownloaded(ctx),
-        tinyMb = TinyAsrLocalRecognizer.getDownloadedSizeBytes(ctx) / mb,
-        tinyDownloading = TinyAsrLocalRecognizer.isDownloading(),
-        tinyProgress = TinyAsrLocalRecognizer.getDownloadProgress(),
-        tinyStatus = TinyAsrLocalRecognizer.getDownloadStatus() ?: "",
-        tinyArch = TinyAsrLocalRecognizer.getLastRuntimeArch() ?: "",
-        tinyThreads = TinyAsrLocalRecognizer.getLastActiveThreads(),
-        tinyInferMs = TinyAsrLocalRecognizer.getLastInferMsStatic(),
+        ) / mb } catch (_: Throwable) { 0L },
+        sherpaDownloading = try { SherpaLocalRecognizer.isDownloading() } catch (_: Throwable) { false },
+        sherpaProgress = try { SherpaLocalRecognizer.getDownloadProgress() } catch (_: Throwable) { 0 },
+        sherpaStatus = try { SherpaLocalRecognizer.getDownloadStatus() ?: "" } catch (_: Throwable) { "" },
+        sherpaProvider = try { SherpaLocalRecognizer.getLastActiveProvider() ?: "" } catch (_: Throwable) { "" },
+        sherpaThreads = try { SherpaLocalRecognizer.getLastActiveThreads() } catch (_: Throwable) { 0 },
+        sherpaInferMs = try { SherpaLocalRecognizer.getLastInferMsStatic() } catch (_: Throwable) { 0 },
+        openAsrAvailable = try { OpenAsrLocalRecognizer.isLibraryAvailable() } catch (_: Throwable) { false },
+        openAsrLoadError = try { OpenAsrLocalRecognizer.getLibraryLoadError() ?: "" } catch (_: Throwable) { "" },
+        openAsrQ4Ready = try { OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K) } catch (_: Throwable) { false },
+        openAsrQ8Ready = try { OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0) } catch (_: Throwable) { false },
+        openAsrFp16Ready = try { OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_FP16) } catch (_: Throwable) { false },
+        openAsrQ4Mb = try { OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K) / mb } catch (_: Throwable) { 0L },
+        openAsrQ8Mb = try { OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0) / mb } catch (_: Throwable) { 0L },
+        openAsrFp16Mb = try { OpenAsrLocalRecognizer.getDownloadedSizeBytes(ctx, OpenAsrLocalRecognizer.QUANT_FP16) / mb } catch (_: Throwable) { 0L },
+        openAsrDownloading = try { OpenAsrLocalRecognizer.isDownloading() } catch (_: Throwable) { false },
+        openAsrProgress = try { OpenAsrLocalRecognizer.getDownloadProgress() } catch (_: Throwable) { 0 },
+        openAsrStatus = try { OpenAsrLocalRecognizer.getDownloadStatus() ?: "" } catch (_: Throwable) { "" },
+        openAsrArch = try { OpenAsrLocalRecognizer.getLastRuntimeArch() ?: "" } catch (_: Throwable) { "" },
+        openAsrThreads = try { OpenAsrLocalRecognizer.getLastActiveThreads() } catch (_: Throwable) { 0 },
+        openAsrInferMs = try { OpenAsrLocalRecognizer.getLastInferMsStatic() } catch (_: Throwable) { 0 },
+        tinyAvailable = try { TinyAsrLocalRecognizer.isLibraryAvailable() } catch (_: Throwable) { false },
+        tinyReady = try { TinyAsrLocalRecognizer.isModelDownloaded(ctx) } catch (_: Throwable) { false },
+        tinyMb = try { TinyAsrLocalRecognizer.getDownloadedSizeBytes(ctx) / mb } catch (_: Throwable) { 0L },
+        tinyDownloading = try { TinyAsrLocalRecognizer.isDownloading() } catch (_: Throwable) { false },
+        tinyProgress = try { TinyAsrLocalRecognizer.getDownloadProgress() } catch (_: Throwable) { 0 },
+        tinyStatus = try { TinyAsrLocalRecognizer.getDownloadStatus() ?: "" } catch (_: Throwable) { "" },
+        tinyArch = try { TinyAsrLocalRecognizer.getLastRuntimeArch() ?: "" } catch (_: Throwable) { "" },
+        tinyThreads = try { TinyAsrLocalRecognizer.getLastActiveThreads() } catch (_: Throwable) { 0 },
+        tinyInferMs = try { TinyAsrLocalRecognizer.getLastInferMsStatic() } catch (_: Throwable) { 0L },
     )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun NativeAsrControlScreen(
+    initialEnabled: Boolean,
     initialModel: String,
     initialPrecision: String,
     initialQuant: String,
     initialOffsetMs: Int,
     githubRepo: String,
-    onApplyAndClose: (model: String, precision: String, quant: String, offsetMs: Int) -> Unit,
+    onApplyAndClose: (enabled: Boolean, openWebStyle: Boolean, model: String, precision: String, quant: String, offsetMs: Int) -> Unit,
 ) {
     val context = LocalContext.current
+    var translationEnabled by remember { mutableStateOf(initialEnabled) }
     var selectedModel by remember { mutableStateOf(initialModel) }
     var selectedPrecision by remember { mutableStateOf(initialPrecision) }
     var selectedQuant by remember { mutableStateOf(initialQuant) }
     var syncOffsetMs by remember { mutableIntStateOf(initialOffsetMs) }
-    var snapshot by remember { mutableStateOf(readNativeAsrSnapshot(context)) }
+    var snapshot by remember { mutableStateOf(safeReadNativeAsrSnapshot(context)) }
     var confirmDeleteKey by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         while (true) {
-            snapshot = readNativeAsrSnapshot(context)
-            delay(500L)
+            val next = withContext(Dispatchers.IO) { safeReadNativeAsrSnapshot(context) }
+            snapshot = next
+            val busy = next.sherpaDownloading || next.openAsrDownloading || next.tinyDownloading
+            delay(if (busy) 550L else 1200L)
         }
     }
 
@@ -287,11 +350,11 @@ private fun NativeAsrControlScreen(
                 title = {
                     Column {
                         Text(
-                            text = "离线语音与同步中心",
+                            text = "实时翻译 · M3 原生中心",
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            text = "Jetpack Compose · Material 3 原生直控",
+                            text = "Jetpack Compose · 零 WebView 开销",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -300,7 +363,7 @@ private fun NativeAsrControlScreen(
                 actions = {
                     TextButton(
                         onClick = {
-                            onApplyAndClose(selectedModel, selectedPrecision, selectedQuant, syncOffsetMs)
+                            onApplyAndClose(translationEnabled, false, selectedModel, selectedPrecision, selectedQuant, syncOffsetMs)
                         },
                     ) {
                         Text("应用并返回", fontWeight = FontWeight.SemiBold)
@@ -317,6 +380,63 @@ private fun NativeAsrControlScreen(
                 .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // 0. Master Translation Switch & Subtitle Style Shortcut
+            ElevatedCard(
+                colors = CardDefaults.elevatedCardColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                ),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (translationEnabled) "实时双语翻译已开启" else "实时双语翻译已关闭",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = if (translationEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        )
+                        Text(
+                            text = "可随时开关，或进入字幕样式与字体设置",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = translationEnabled,
+                        onCheckedChange = { translationEnabled = it },
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            onApplyAndClose(translationEnabled, true, selectedModel, selectedPrecision, selectedQuant, syncOffsetMs)
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("字幕样式与字体")
+                    }
+                    Button(
+                        onClick = {
+                            onApplyAndClose(true, false, selectedModel, selectedPrecision, selectedQuant, syncOffsetMs)
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(if (translationEnabled) "保存并返回" else "开启并返回")
+                    }
+                }
+            }
+
             // 1. Active downloads progress banners (if any)
             if (snapshot.sherpaDownloading) {
                 DownloadProgressCard(

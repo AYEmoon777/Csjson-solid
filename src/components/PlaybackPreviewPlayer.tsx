@@ -3638,7 +3638,9 @@ export const PlaybackPreviewPlayer = forwardRef<
         lowRamForFp32: Boolean(info.lowRamForFp32),
       });
     };
-    void syncModelStatus();
+    const initTimer = window.setTimeout(() => {
+      if (!cancelled) void syncModelStatus();
+    }, 280);
     const anyDownloading =
       subtitleModelState.downloading ||
       subtitleModelState.openAsrDownloading ||
@@ -3646,10 +3648,11 @@ export const PlaybackPreviewPlayer = forwardRef<
     const poll = anyDownloading
       ? window.setInterval(() => {
           void syncModelStatus();
-        }, 550)
+        }, 700)
       : null;
     return () => {
       cancelled = true;
+      window.clearTimeout(initTimer);
       if (poll !== null) window.clearInterval(poll);
     };
   }, [
@@ -4069,21 +4072,43 @@ export const PlaybackPreviewPlayer = forwardRef<
     });
   }
 
-  async function handleOpenNativeComposeAsrPanel() {
+  async function handleOpenNativeComposeAsrPanel(fromPlayerBtn: boolean = false) {
     const res = await openNativeAsrControlPanel({
+      enabled: subtitleEnabled,
       model: subtitleLocalModel,
       precision: senseVoicePrecision,
       openAsrQuant,
       syncOffsetMs,
       githubRepo: loadSavedUpdateRepo(),
     });
-    if (res?.updated) {
+    if (!res) {
+      if (fromPlayerBtn) {
+        setShowSubtitlePanel(true);
+      }
+      return;
+    }
+    if (res.updated) {
       if (res.model) setSubtitleLocalModel(res.model);
       if (res.precision) setSenseVoicePrecision(res.precision);
       if (res.openAsrQuant) setOpenAsrQuant(res.openAsrQuant);
       if (typeof res.syncOffsetMs === 'number') setSyncOffsetMs(res.syncOffsetMs);
+      if (typeof res.enabled === 'boolean') {
+        setSubtitleEnabled(res.enabled);
+      } else if (!subtitleEnabled && !res.openWebStyle) {
+        // Backward compatibility for older APKs that don't return RESULT_ENABLED
+        setSubtitleEnabled(true);
+      }
+      if (res.openWebStyle) {
+        setSubtitlePanelTab('style');
+        setShowSubtitlePanel(true);
+        return;
+      }
     }
-    const info = await manageNativeSubtitleModel('status');
+    if (fromPlayerBtn && res.updated && res.enabled !== false) {
+      // Avoid reopening the heavy WebView modal when M3 native handled everything cleanly
+      setShowSubtitlePanel(false);
+    }
+    const info = await manageNativeSubtitleModel('status').catch(() => null);
     if (info) {
       setSubtitleModelState({
         sherpaAvailable: info.sherpaAvailable,
@@ -6865,6 +6890,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                       onClick={(e) => {
                         e.stopPropagation();
                         revealControlsBriefly();
+                        // Default to zero-WebView Jetpack Compose M3 Native panel on Android APK
+                        if (isNativeAsrControlAvailable()) {
+                          void handleOpenNativeComposeAsrPanel(true);
+                          return;
+                        }
                         if (!subtitleEnabled) {
                           setSubtitleEnabled(true);
                           setShowSubtitlePanel(true);
@@ -7626,7 +7656,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               <div
                 data-testid="live-subtitle-toolbar"
                 onClick={(e) => e.stopPropagation()}
-                className="relative w-full max-w-lg max-h-[78dvh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.96] backdrop-blur-sm border border-white/15 shadow-2xl px-3.5 py-2.5 space-y-2.5 select-none text-white"
+                className="relative w-full max-w-lg max-h-[78dvh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.97] border border-white/15 shadow-2xl px-3.5 py-2.5 space-y-2.5 select-none text-white"
               >
                 {/* Overlay Header: title + Material 3 native sheet trigger + translation ON/OFF switch + close button */}
                 <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10">
