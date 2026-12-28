@@ -1080,11 +1080,17 @@ public class LiveSubtitleEngine {
     }
 
     private boolean isAnyLocalModelReady() {
-        boolean sherpaLibReady = SherpaLocalRecognizer.isLibraryAvailable();
-        boolean sherpaOfficialReady = sherpaLibReady && SherpaLocalRecognizer.isModelDownloaded(appContext);
-        boolean sherpaAnimeReady = sherpaLibReady && SherpaLocalRecognizer.isAnyVariantModelDownloaded(appContext, SherpaLocalRecognizer.VARIANT_ANIME_JA);
-        boolean tinyReady = TinyAsrLocalRecognizer.isLibraryAvailable() && TinyAsrLocalRecognizer.isModelDownloaded(appContext);
-        boolean openAsrReady = OpenAsrLocalRecognizer.isLibraryAvailable() && OpenAsrLocalRecognizer.isAnyModelDownloaded(appContext);
+        boolean sherpaOfficialDownloaded = SherpaLocalRecognizer.isModelDownloaded(appContext);
+        boolean sherpaAnimeDownloaded = SherpaLocalRecognizer.isAnyVariantModelDownloaded(appContext, SherpaLocalRecognizer.VARIANT_ANIME_JA);
+        boolean sherpaLibReady = (sherpaOfficialDownloaded || sherpaAnimeDownloaded) && SherpaLocalRecognizer.isLibraryAvailable();
+        boolean sherpaOfficialReady = sherpaOfficialDownloaded && sherpaLibReady;
+        boolean sherpaAnimeReady = sherpaAnimeDownloaded && sherpaLibReady;
+        boolean tinyReady = LOCAL_MODEL_TINYASR.equals(localModel)
+                && TinyAsrLocalRecognizer.isModelDownloaded(appContext)
+                && TinyAsrLocalRecognizer.isLibraryAvailable();
+        boolean openAsrReady = LOCAL_MODEL_OPENASR.equals(localModel)
+                && OpenAsrLocalRecognizer.isAnyModelDownloaded(appContext)
+                && OpenAsrLocalRecognizer.isLibraryAvailable();
 
         if (LOCAL_MODEL_TINYASR.equals(localModel)) {
             return tinyReady || sherpaOfficialReady;
@@ -1162,19 +1168,25 @@ public class LiveSubtitleEngine {
         final boolean reqItn = asrUseItn;
         final int reqThreads = Math.max(0, Math.min(6, asrThreads));
 
-        final boolean tinyLibReady = TinyAsrLocalRecognizer.isLibraryAvailable();
-        final boolean tinyModelReady = TinyAsrLocalRecognizer.isModelDownloaded(appContext);
-        final boolean openAsrLibReady = OpenAsrLocalRecognizer.isLibraryAvailable();
-        final boolean openAsrModelReady = OpenAsrLocalRecognizer.isAnyModelDownloaded(appContext);
-        final boolean sherpaLibReady = SherpaLocalRecognizer.isLibraryAvailable();
-        final boolean sherpaOfficialReady = sherpaLibReady && SherpaLocalRecognizer.isModelDownloaded(appContext);
-        final boolean sherpaAnimeReady = sherpaLibReady && SherpaLocalRecognizer.isAnyVariantModelDownloaded(appContext, SherpaLocalRecognizer.VARIANT_ANIME_JA);
-        final boolean sherpaAnyReady = sherpaOfficialReady || sherpaAnimeReady;
-
         final boolean wantsTiny = LOCAL_MODEL_TINYASR.equals(selectedModel);
         final boolean wantsOpenAsr = LOCAL_MODEL_OPENASR.equals(selectedModel);
         final boolean wantsAnime = LOCAL_MODEL_SENSEVOICE_ANIME.equals(selectedModel);
         final boolean wantsStreaming = LOCAL_MODEL_STREAMING_SENSEVOICE.equals(selectedModel);
+
+        final boolean tinyModelReady = TinyAsrLocalRecognizer.isModelDownloaded(appContext);
+        final boolean tinyLibReady = (wantsTiny && tinyModelReady)
+                ? TinyAsrLocalRecognizer.isLibraryAvailable()
+                : TinyAsrLocalRecognizer.isLibraryPackaged(appContext);
+        final boolean openAsrModelReady = OpenAsrLocalRecognizer.isAnyModelDownloaded(appContext);
+        final boolean openAsrLibReady = (wantsOpenAsr && openAsrModelReady)
+                ? OpenAsrLocalRecognizer.isLibraryAvailable()
+                : OpenAsrLocalRecognizer.isLibraryPackaged(appContext);
+        final boolean sherpaOfficialDownloaded = SherpaLocalRecognizer.isModelDownloaded(appContext);
+        final boolean sherpaAnimeDownloaded = SherpaLocalRecognizer.isAnyVariantModelDownloaded(appContext, SherpaLocalRecognizer.VARIANT_ANIME_JA);
+        final boolean sherpaLibReady = SherpaLocalRecognizer.isLibraryAvailable();
+        final boolean sherpaOfficialReady = sherpaOfficialDownloaded && sherpaLibReady;
+        final boolean sherpaAnimeReady = sherpaAnimeDownloaded && sherpaLibReady;
+        final boolean sherpaAnyReady = sherpaOfficialReady || sherpaAnimeReady;
 
         final boolean useTiny = wantsTiny && tinyLibReady && tinyModelReady;
         final boolean useOpenAsr = wantsOpenAsr && openAsrLibReady && openAsrModelReady;
@@ -2800,20 +2812,22 @@ public class LiveSubtitleEngine {
             int threads = Math.max(0, Math.min(8, asrThreadsRaw));
 
             boolean tinyReady = context != null
-                    && TinyAsrLocalRecognizer.isLibraryAvailable()
-                    && TinyAsrLocalRecognizer.isModelDownloaded(context);
+                    && LOCAL_MODEL_TINYASR.equals(targetLocalModel)
+                    && TinyAsrLocalRecognizer.isModelDownloaded(context)
+                    && TinyAsrLocalRecognizer.isLibraryAvailable();
             boolean openAsrReady = context != null
-                    && OpenAsrLocalRecognizer.isLibraryAvailable()
-                    && OpenAsrLocalRecognizer.isAnyModelDownloaded(context);
-            boolean sherpaOfficialReady = context != null
-                    && SherpaLocalRecognizer.isLibraryAvailable()
-                    && SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_OFFICIAL)
-                    || (context != null && SherpaLocalRecognizer.isLibraryAvailable()
-                    && SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_OFFICIAL));
-            boolean sherpaAnimeReady = context != null
-                    && SherpaLocalRecognizer.isLibraryAvailable()
+                    && LOCAL_MODEL_OPENASR.equals(targetLocalModel)
+                    && OpenAsrLocalRecognizer.isAnyModelDownloaded(context)
+                    && OpenAsrLocalRecognizer.isLibraryAvailable();
+            boolean sherpaOfficialDownloaded = context != null
+                    && (SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_OFFICIAL)
+                    || SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_OFFICIAL));
+            boolean sherpaAnimeDownloaded = context != null
                     && (SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_ANIME_JA)
                     || SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
+            boolean sherpaLibReady = (sherpaOfficialDownloaded || sherpaAnimeDownloaded) && SherpaLocalRecognizer.isLibraryAvailable();
+            boolean sherpaOfficialReady = sherpaOfficialDownloaded && sherpaLibReady;
+            boolean sherpaAnimeReady = sherpaAnimeDownloaded && sherpaLibReady;
             boolean sherpaReady = sherpaOfficialReady || sherpaAnimeReady;
             boolean anyLocalReady = (LOCAL_MODEL_TINYASR.equals(targetLocalModel) && tinyReady)
                     || (LOCAL_MODEL_OPENASR.equals(targetLocalModel) && openAsrReady)

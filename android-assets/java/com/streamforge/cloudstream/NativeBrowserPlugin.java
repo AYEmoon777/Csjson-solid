@@ -3956,6 +3956,7 @@ public class NativeBrowserPlugin extends Plugin {
             call.reject("Context unavailable");
             return;
         }
+        try {
         String action = call.getString("action", "status");
         String model = LiveSubtitleEngine.normalizeLocalModel(
                 call.getString("model", LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE)
@@ -4025,7 +4026,7 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("animeInt8SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_ANIME_JA));
         ret.put("animeFp32SizeBytes", SherpaLocalRecognizer.getDownloadedSizeBytes(ctx, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_ANIME_JA));
         // OpenASR (.oasr) Q4_K / Q8_0 / FP16 fields & runtime telemetry
-        ret.put("openAsrAvailable", OpenAsrLocalRecognizer.isLibraryAvailable());
+        ret.put("openAsrAvailable", OpenAsrLocalRecognizer.isLibraryPackaged(ctx));
         ret.put("openAsrDownloaded", OpenAsrLocalRecognizer.isAnyModelDownloaded(ctx));
         ret.put("openAsrQ4kDownloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q4_K));
         ret.put("openAsrQ80Downloaded", OpenAsrLocalRecognizer.isModelDownloaded(ctx, OpenAsrLocalRecognizer.QUANT_Q8_0));
@@ -4044,7 +4045,7 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("openAsrLastAvgRtf", (double) OpenAsrLocalRecognizer.getLastAvgRtfStatic());
         ret.put("openAsrLoadError", OpenAsrLocalRecognizer.getLibraryLoadError());
         // Telegram TinyASR INT4 fields & runtime telemetry
-        ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryAvailable());
+        ret.put("tinyAsrAvailable", TinyAsrLocalRecognizer.isLibraryPackaged(ctx));
         ret.put("tinyAsrDownloaded", TinyAsrLocalRecognizer.isModelDownloaded(ctx));
         ret.put("tinyAsrDownloading", TinyAsrLocalRecognizer.isDownloading());
         ret.put("tinyAsrProgress", TinyAsrLocalRecognizer.getDownloadProgress());
@@ -4062,6 +4063,12 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("deviceRamMb", SherpaLocalRecognizer.getDeviceTotalRamMb(ctx));
         ret.put("lowRamForFp32", SherpaLocalRecognizer.isLowRamForFp32(ctx));
         call.resolve(ret);
+        } catch (Throwable t) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("error", t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName());
+            call.resolve(err);
+        }
     }
 
     @PluginMethod
@@ -4101,7 +4108,22 @@ public class NativeBrowserPlugin extends Plugin {
                     NativeAsrControlActivity.EXTRA_GITHUB_REPO,
                     call.getString("githubRepo", "")
             );
-            startActivityForResult(call, intent, "handleNativeAsrControlResult");
+            final Activity activity = getActivity();
+            if (activity == null || activity.isFinishing()) {
+                call.reject("Activity unavailable");
+                return;
+            }
+            activity.runOnUiThread(() -> {
+                try {
+                    if (activity.isFinishing()) {
+                        call.reject("Activity finishing");
+                        return;
+                    }
+                    startActivityForResult(call, intent, "handleNativeAsrControlResult");
+                } catch (Throwable t) {
+                    call.reject("Failed to open M3 native panel: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
+                }
+            });
         } catch (Throwable t) {
             call.reject("Failed to open M3 native panel: " + (t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName()));
         }

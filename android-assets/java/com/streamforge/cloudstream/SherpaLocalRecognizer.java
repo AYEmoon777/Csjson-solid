@@ -176,8 +176,9 @@ public final class SherpaLocalRecognizer {
         if (cached != null) return cached;
         boolean ok;
         try {
-            Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer");
-            Class.forName("com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig");
+            ClassLoader cl = SherpaLocalRecognizer.class.getClassLoader();
+            Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer", false, cl);
+            Class.forName("com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig", false, cl);
             ok = true;
         } catch (Throwable ignored) {
             ok = false;

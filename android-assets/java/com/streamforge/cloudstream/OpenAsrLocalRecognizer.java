@@ -161,6 +161,19 @@ public final class OpenAsrLocalRecognizer {
         return ok;
     }
 
+    public static boolean isLibraryPackaged(Context context) {
+        Boolean cached = sLibraryAvailableCache;
+        if (cached != null) return cached;
+        if (context == null) return false;
+        try {
+            String nativeDir = context.getApplicationInfo().nativeLibraryDir;
+            if (nativeDir == null || nativeDir.isEmpty()) return false;
+            return new File(nativeDir, "libopenasr_jni.so").isFile();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static String getLibraryLoadError() {
         return sLibraryLoadError != null ? sLibraryLoadError : "";
     }

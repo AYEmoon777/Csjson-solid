@@ -145,6 +145,19 @@ public final class TinyAsrLocalRecognizer {
         return ok;
     }
 
+    public static boolean isLibraryPackaged(Context context) {
+        Boolean cached = sLibraryAvailableCache;
+        if (cached != null) return cached;
+        if (context == null) return false;
+        try {
+            String nativeDir = context.getApplicationInfo().nativeLibraryDir;
+            if (nativeDir == null || nativeDir.isEmpty()) return false;
+            return new File(nativeDir, "libtinyasr_jni.so").isFile();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static File getModelDir(Context context) {
         return new File(context.getApplicationContext().getFilesDir(), MODEL_SUBDIR);
     }
