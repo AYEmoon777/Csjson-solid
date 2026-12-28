@@ -383,17 +383,57 @@ export function cleanCloudSubtitleJapanese(raw: string): string {
 export function computeOptimalSyncLeadMs(
   measuredAsrRttMs: number,
   chunkDurationMs = 2100,
-  prevLeadMs?: number
+  prevLeadMs?: number,
+  strategy?: AsrSyncStrategy
 ): number {
-  const safeRtt = Number.isFinite(measuredAsrRttMs) ? Math.max(250, Math.min(6000, measuredAsrRttMs)) : 1200;
-  // Always reserve headroom for a full continuous dialogue clause (~2.1s) so long lines never arrive late
-  const safeChunk = Number.isFinite(chunkDurationMs) ? Math.max(2100, Math.min(2600, chunkDurationMs)) : 2100;
-  // Lead covers: clause capture + crisp pause flush (~300ms) + cloud RTT + render/eye-scan margin (~750ms)
-  const rawTarget = Math.round(safeChunk + 300 + safeRtt + 750);
-  const clamped = Math.max(3200, Math.min(8200, rawTarget));
+  const safeRtt = Number.isFinite(measuredAsrRttMs) ? Math.max(200, Math.min(6000, measuredAsrRttMs)) : 1000;
+  if (!strategy) {
+    // Backward-compatible default formula when caller omits strategy
+    const safeChunk = Number.isFinite(chunkDurationMs) ? Math.max(2100, Math.min(2600, chunkDurationMs)) : 2100;
+    const rawTarget = Math.round(safeChunk + 300 + safeRtt + 750);
+    const clamped = Math.max(3200, Math.min(8200, rawTarget));
+    if (typeof prevLeadMs === 'number' && Number.isFinite(prevLeadMs) && prevLeadMs > 0) {
+      return Math.round(Math.max(3200, Math.min(8200, prevLeadMs * 0.65 + clamped * 0.35)));
+    }
+    return clamped;
+  }
+  const chunkMs = Number.isFinite(chunkDurationMs) ? Math.max(550, Math.min(3600, chunkDurationMs)) : 1300;
+  let minLead = 1600;
+  let maxLead = 5800;
+  let margin = 420;
+  let pausePad = 220;
+  let emaWeight = 0.55;
+  if (strategy === 'low_latency') {
+    minLead = 1000;
+    maxLead = 3800;
+    margin = 180;
+    pausePad = 140;
+    emaWeight = 0.4;
+  } else if (strategy === 'high_accuracy') {
+    minLead = 3200;
+    maxLead = 9200;
+    margin = 850;
+    pausePad = 420;
+    emaWeight = 0.68;
+  } else if (strategy === 'auto') {
+    if (safeRtt < 950) {
+      minLead = 1200;
+      maxLead = 4200;
+      margin = 220;
+      pausePad = 160;
+      emaWeight = 0.45;
+    } else if (safeRtt > 2200) {
+      minLead = 2400;
+      maxLead = 7400;
+      margin = 520;
+      pausePad = 240;
+      emaWeight = 0.55;
+    }
+  }
+  const rawTarget = Math.round(chunkMs + pausePad + safeRtt + margin);
+  const clamped = Math.max(minLead, Math.min(maxLead, rawTarget));
   if (typeof prevLeadMs === 'number' && Number.isFinite(prevLeadMs) && prevLeadMs > 0) {
-    // Smooth EMA so occasional network spikes don't jerk the look-ahead window
-    return Math.round(Math.max(3200, Math.min(8200, prevLeadMs * 0.65 + clamped * 0.35)));
+    return Math.round(Math.max(minLead, Math.min(maxLead, prevLeadMs * emaWeight + clamped * (1 - emaWeight))));
   }
   return clamped;
 }
@@ -763,6 +803,10 @@ export interface WebSubtitleTapOptions {
   asrUseItn?: boolean;
   asrThreads?: number;
   syncOffsetMs?: number;
+  syncStrategy?: AsrSyncStrategy;
+  vadMode?: AsrVadMode;
+  streamingChunkMs?: number;
+  streamingOverlapMs?: number;
   /** Optional same-origin proxy URL for non-HLS cross-origin MP4 shadow capture on Web */
   proxyMediaUrl?: string;
   /** Optional media loader to attach HLS/MP4 stream onto the hidden silent look-ahead <video> */
@@ -775,6 +819,8 @@ export interface WebSubtitleTapController {
   skipSyncWait: () => void;
   ingestMediaSegment: (seg: IngestedMediaSegment) => void;
   setSyncOffsetMs?: (offsetMs: number) => void;
+  setSyncStrategy?: (strategy: AsrSyncStrategy) => void;
+  setVadMode?: (mode: AsrVadMode) => void;
 }
 
 /**
@@ -1128,6 +1174,8 @@ export function startWebVideoSubtitleTap(
   const asrThreads =
     typeof opts.asrThreads === 'number' ? Math.max(0, Math.min(6, Math.round(opts.asrThreads))) : 0;
   let currentSyncOffsetMs = clampSyncOffsetMs(opts.syncOffsetMs);
+  let currentSyncStrategy: AsrSyncStrategy = normalizeSyncStrategy(opts.syncStrategy);
+  let currentVadMode: AsrVadMode = normalizeVadMode(opts.vadMode);
 
   let stopped = false;
   const activeAbortControllers = new Set<AbortController>();
@@ -1183,11 +1231,66 @@ export function startWebVideoSubtitleTap(
   let decodingSegment = false;
 
   const TARGET_RATE = 16000;
-  const VAD_THRESHOLD = 0.008;
-  const SOFT_DIP_THRESHOLD = VAD_THRESHOLD * 1.35;
+  const getVadThreshold = () =>
+    currentVadMode === 'anime_bgm' ? 0.012 : currentVadMode === 'sensitive' ? 0.0055 : 0.008;
   const isLocalNativeRoute =
     isNativeSubtitleTranscribeAvailable() &&
     (enginePref === 'local' || enginePref === 'auto');
+  const getStrategyTiming = () => {
+    if (currentSyncStrategy === 'low_latency') {
+      return {
+        preDisplayLeadMs: 140,
+        holdAfterMs: 200,
+        staleDropMs: 200,
+        softDipFlushMs: 70,
+        catchUpRate: 1.5,
+      };
+    }
+    if (currentSyncStrategy === 'high_accuracy') {
+      return {
+        preDisplayLeadMs: 280,
+        holdAfterMs: 880,
+        staleDropMs: 900,
+        softDipFlushMs: 160,
+        catchUpRate: 1.32,
+      };
+    }
+    if (currentSyncStrategy === 'balanced') {
+      return {
+        preDisplayLeadMs: 220,
+        holdAfterMs: 460,
+        staleDropMs: 450,
+        softDipFlushMs: 110,
+        catchUpRate: 1.38,
+      };
+    }
+    // auto: dynamically adapts to live RTT
+    if (measuredLatencyMs > 0 && measuredLatencyMs < 950) {
+      return {
+        preDisplayLeadMs: 160,
+        holdAfterMs: 300,
+        staleDropMs: 280,
+        softDipFlushMs: 85,
+        catchUpRate: 1.45,
+      };
+    }
+    if (measuredLatencyMs > 2200) {
+      return {
+        preDisplayLeadMs: 230,
+        holdAfterMs: 520,
+        staleDropMs: 300,
+        softDipFlushMs: 95,
+        catchUpRate: 1.48,
+      };
+    }
+    return {
+      preDisplayLeadMs: 200,
+      holdAfterMs: 440,
+      staleDropMs: 420,
+      softDipFlushMs: 105,
+      catchUpRate: 1.4,
+    };
+  };
   const getActiveLimits = () =>
     computeAdaptiveSubtitleChunkLimits({
       sampleRate: TARGET_RATE,
@@ -1197,9 +1300,9 @@ export function startWebVideoSubtitleTap(
         (localModel === 'openasr' && openAsrQuant === 'fp16'),
       isLocalNative: isLocalNativeRoute,
       measuredLatencyMs,
+      syncStrategy: currentSyncStrategy,
     });
-  const SOFT_DIP_FLUSH_MS = 110;
-  const MAX_CONCURRENT_REQUESTS = isLocalNativeRoute ? 1 : 2;
+  const MAX_CONCURRENT_REQUESTS = isLocalNativeRoute ? 1 : 3;
 
   const emitSyncState = () => {
     callbacks.onSyncState?.({
@@ -1243,9 +1346,11 @@ export function startWebVideoSubtitleTap(
     const safeSec = Math.max(0, fromSec);
     syncBuffering = false;
     pausedMainForSync = false;
+    const timing = getStrategyTiming();
     try {
-      shadowVideo.currentTime = safeSec;
-      shadowVideo.playbackRate = 1.26;
+      const jumpSec = Math.min(2.8, targetLeadMs / 1000);
+      shadowVideo.currentTime = safeSec + jumpSec * 0.5;
+      shadowVideo.playbackRate = timing.catchUpRate;
       void shadowVideo.play().catch(() => {});
     } catch {
       // ignore seek before ready
@@ -1348,7 +1453,12 @@ export function startWebVideoSubtitleTap(
     }
 
     measuredLatencyMs = measuredLatencyMs > 0 ? Math.round(measuredLatencyMs * 0.6 + rttMs * 0.4) : rttMs;
-    targetLeadMs = computeOptimalSyncLeadMs(measuredLatencyMs, chunkDurationMs, targetLeadMs);
+    targetLeadMs = computeOptimalSyncLeadMs(
+      measuredLatencyMs,
+      chunkDurationMs,
+      targetLeadMs,
+      currentSyncStrategy
+    );
     emitSyncState();
 
     const ja = normalizeSubtitleLine(data.ja || '');
@@ -1356,9 +1466,10 @@ export function startWebVideoSubtitleTap(
     if (!ja && !zh) return;
     if (ja) lastContextJa = ja;
 
+    const timing = getStrategyTiming();
     const energyCurve = buildNormalizedEnergyCurve(capturedRms, 32);
     const effectiveStartMs = Math.max(0, capturedStartMs - 60);
-    const effectiveEndMs = Math.max(effectiveStartMs + chunkDurationMs, capturedEndMs + 160);
+    const effectiveEndMs = Math.max(effectiveStartMs + chunkDurationMs, capturedEndMs + 140);
 
     if (lookAheadActive) {
       const cue: SubtitleSyncCue = {
@@ -1371,15 +1482,16 @@ export function startWebVideoSubtitleTap(
         engine: data.engine || '免费云端同步字幕',
         asrLatencyMs: rttMs,
       };
-      cueQueue = [...cueQueue.filter((c) => c.endMs > video.currentTime * 1000 - 4000), cue]
+      const curPlayMs = video.currentTime * 1000;
+      cueQueue = [...cueQueue.filter((c) => c.endMs > curPlayMs - 2000), cue]
         .sort((a, b) => a.startMs - b.startMs)
-        .slice(-50);
+        .slice(-40);
 
       if (syncBuffering) {
         finishSyncPrebuffer();
       }
-      const playMs = isFromDirectMainTap ? capturedEndMs : video.currentTime * 1000;
-      if (playMs >= cue.startMs - 240 && playMs <= cue.endMs + 520) {
+      const playMs = isFromDirectMainTap ? capturedEndMs : curPlayMs + currentSyncOffsetMs;
+      if (playMs >= cue.startMs - timing.preDisplayLeadMs && playMs <= cue.endMs + timing.holdAfterMs) {
         lastDispatchedCueId = cue.id;
         const normT = Math.max(0, Math.min(1, (playMs - cue.startMs) / Math.max(300, cue.endMs - cue.startMs)));
         callbacks.onCaption({
@@ -1413,16 +1525,18 @@ export function startWebVideoSubtitleTap(
   const drainPendingUtterances = () => {
     if (stopped || inFlightCount >= MAX_CONCURRENT_REQUESTS) return;
     const playMs = Math.round((Number.isFinite(video.currentTime) ? video.currentTime : 0) * 1000);
-    // Drop utterances already past playhead (tighter cutoff when latency is high so subtitles never snowball behind)
-    const staleLagMs = measuredLatencyMs > 1200 ? 750 : 1800;
+    const timing = getStrategyTiming();
+    // Drop already-passed utterances aggressively so cloud latency never snowballs into 8–10s lag
+    const staleLagMs = timing.staleDropMs;
+    const focusTargetMs = playMs + 600;
     pendingUtterances = pendingUtterances
       .filter((u) => u.gen === seekGeneration && u.endMs >= playMs - staleLagMs)
-      .sort((a, b) => a.startMs - b.startMs);
+      .sort((a, b) => Math.abs(a.startMs - focusTargetMs) - Math.abs(b.startMs - focusTargetMs));
 
     while (!stopped && inFlightCount < MAX_CONCURRENT_REQUESTS && pendingUtterances.length > 0) {
-      // Only transcribe utterances within 24s ahead of playhead so we never burn CPU/quota on far-buffered segments
+      // Only transcribe utterances within 14s ahead of playhead so we never clog workers with far-buffered segments
       const next = pendingUtterances[0];
-      if (next.startMs > playMs + 24000) break;
+      if (next.startMs > playMs + 14000) break;
       pendingUtterances.shift();
 
       inFlightCount++;
@@ -1677,8 +1791,11 @@ export function startWebVideoSubtitleTap(
       }
 
       const now = Date.now();
+      const vadThreshold = getVadThreshold();
+      const softDipThreshold = vadThreshold * 1.35;
+      const curTiming = getStrategyTiming();
       const mediaNowMs = Math.max(0, Math.round(tapVideo.currentTime * 1000));
-      if (rms >= VAD_THRESHOLD) {
+      if (rms >= vadThreshold) {
         if (speechSamples === 0) {
           speechStartedAtWall = now;
           softDipStartWall = 0;
@@ -1690,7 +1807,7 @@ export function startWebVideoSubtitleTap(
         const pcm16 = downsampleFloat32ToInt16(input, inputRate, TARGET_RATE);
         speechChunks.push(pcm16);
         speechSamples += pcm16.length;
-        if (rms < SOFT_DIP_THRESHOLD) {
+        if (rms < softDipThreshold) {
           if (softDipStartWall === 0) softDipStartWall = now;
         } else {
           softDipStartWall = 0;
@@ -1710,13 +1827,13 @@ export function startWebVideoSubtitleTap(
       const enoughSpeechAndPaused =
         speechSamples >= limits.minSpeechSamples && lastVoiceAtWall > 0 && now - lastVoiceAtWall >= limits.pauseFlushMs;
       const softBreathSplit =
-        speechSamples >= limits.softSplitSamples && softDipStartWall > 0 && now - softDipStartWall >= SOFT_DIP_FLUSH_MS;
+        speechSamples >= limits.softSplitSamples && softDipStartWall > 0 && now - softDipStartWall >= curTiming.softDipFlushMs;
       const reachedMaxChunk =
         speechSamples >= limits.maxSpeechSamples ||
         (speechStartedAtWall > 0 && speechSamples >= limits.minSpeechSamples && now - speechStartedAtWall >= limits.maxWallMs);
 
       if ((enoughSpeechAndPaused || softBreathSplit || reachedMaxChunk) && inFlightCount < MAX_CONCURRENT_REQUESTS) {
-        if (!isLikelySpeechRmsFrames(speechRmsFrames, VAD_THRESHOLD)) {
+        if (!isLikelySpeechRmsFrames(speechRmsFrames, vadThreshold)) {
           clearBuffers();
           return;
         }
@@ -1741,8 +1858,8 @@ export function startWebVideoSubtitleTap(
         const dur = Number.isFinite(item.seg.durationSec) && item.seg.durationSec > 0 ? item.seg.durationSec : 4;
         return (
           item.gen === seekGeneration &&
-          item.seg.startSec + dur >= playSec - 2.0 &&
-          item.seg.startSec <= playSec + 32.0
+          item.seg.startSec + dur >= playSec - 1.0 &&
+          item.seg.startSec <= playSec + 18.0
         );
       })
       .sort((a, b) => Math.abs(a.seg.startSec - playSec) - Math.abs(b.seg.startSec - playSec));
@@ -1852,7 +1969,10 @@ export function startWebVideoSubtitleTap(
           const frameEndMs = Math.round(frameStartMs + frameDurMs);
 
           const segLimits = getActiveLimits();
-          if (rms >= VAD_THRESHOLD) {
+          const vadThreshold = getVadThreshold();
+          const softDipThreshold = vadThreshold * 1.35;
+          const segTiming = getStrategyTiming();
+          if (rms >= vadThreshold) {
             if (localSamples === 0) {
               localStartMs = frameStartMs;
               softDipMs = 0;
@@ -1863,7 +1983,7 @@ export function startWebVideoSubtitleTap(
             const pcm16 = downsampleFloat32ToInt16(slice, rate, TARGET_RATE);
             localChunks.push(pcm16);
             localSamples += pcm16.length;
-            if (rms < SOFT_DIP_THRESHOLD) {
+            if (rms < softDipThreshold) {
               softDipMs += frameDurMs;
             } else {
               softDipMs = 0;
@@ -1880,10 +2000,10 @@ export function startWebVideoSubtitleTap(
           }
 
           const pausedDone = localSamples >= segLimits.minSpeechSamples && silentTailMs >= segLimits.pauseFlushMs;
-          const softSplit = localSamples >= segLimits.softSplitSamples && softDipMs >= SOFT_DIP_FLUSH_MS;
+          const softSplit = localSamples >= segLimits.softSplitSamples && softDipMs >= segTiming.softDipFlushMs;
           const maxCap = localSamples >= segLimits.maxSpeechSamples;
           if (pausedDone || softSplit || maxCap) {
-            if (isLikelySpeechRmsFrames(localRms, VAD_THRESHOLD)) {
+            if (isLikelySpeechRmsFrames(localRms, vadThreshold)) {
               emitLocalUtterance();
             } else {
               localChunks = [];
@@ -1895,7 +2015,7 @@ export function startWebVideoSubtitleTap(
           }
         }
         // Flush trailing utterance at segment boundary if meaningful and speech-like
-        if (isLikelySpeechRmsFrames(localRms, VAD_THRESHOLD)) {
+        if (isLikelySpeechRmsFrames(localRms, getVadThreshold())) {
           emitLocalUtterance();
         }
 
@@ -1917,7 +2037,7 @@ export function startWebVideoSubtitleTap(
     if (!seg.bytes || seg.bytes.byteLength < 64 || seg.bytes.byteLength > MAX_RAW_SEGMENT_BYTES) return;
     const playSec = Number.isFinite(video.currentTime) ? video.currentTime : 0;
     const durSec = Number.isFinite(seg.durationSec) && seg.durationSec > 0 ? seg.durationSec : 4;
-    if (seg.startSec + durSec < playSec - 2.0 || seg.startSec > playSec + 32.0) return;
+    if (seg.startSec + durSec < playSec - 1.0 || seg.startSec > playSec + 18.0) return;
     if (processedSegmentKeys.has(seg.key)) return;
     processedSegmentKeys.add(seg.key);
     if (processedSegmentKeys.size > 160) {
@@ -1945,7 +2065,8 @@ export function startWebVideoSubtitleTap(
     }
     if (lookAheadActive) {
       const playMs = Math.max(0, Math.round(video.currentTime * 1000) + currentSyncOffsetMs);
-      const cue = pickActiveSubtitleCue(cueQueue, playMs, 560, 220);
+      const timing = getStrategyTiming();
+      const cue = pickActiveSubtitleCue(cueQueue, playMs, timing.holdAfterMs, timing.preDisplayLeadMs);
       if (cue) {
         const dur = Math.max(300, cue.endMs - cue.startMs);
         const normT = Math.max(0, Math.min(1, (playMs - cue.startMs) / dur));
@@ -1980,13 +2101,15 @@ export function startWebVideoSubtitleTap(
       }
     } else if (directCue) {
       const elapsed = Date.now() - directCue.startedAt;
-      const normT = Math.max(0, Math.min(1, elapsed / Math.max(600, directCue.durationMs)));
+      const timing = getStrategyTiming();
+      const normT = Math.max(0, Math.min(1, elapsed / Math.max(500, directCue.durationMs)));
       const karaoke = computeJapaneseKaraokeState(directCue.ja, normT, directCue.energyCurve);
+      const maxShowMs = Math.max(1600, directCue.durationMs + timing.holdAfterMs * 2);
       callbacks.onKaraokeTick?.({
         ja: directCue.ja,
         zh: directCue.zh,
         karaoke,
-        visible: elapsed < Math.max(4500, directCue.durationMs + 2200),
+        visible: elapsed < maxShowMs,
       });
     }
     rafId = window.requestAnimationFrame(runKaraokeLoop);
@@ -2092,21 +2215,21 @@ export function startWebVideoSubtitleTap(
               }
               return;
             }
-            if (lead < -1800 || lead > targetLeadMs + 4200) {
+            if (lead < -1200 || lead > targetLeadMs + 3200) {
               try {
-                shadowVideo.currentTime = Math.max(0, (mainMs + Math.min(1800, targetLeadMs)) / 1000);
-                shadowVideo.playbackRate = 1.26;
+                shadowVideo.currentTime = Math.max(0, (mainMs + Math.min(2800, targetLeadMs)) / 1000);
+                shadowVideo.playbackRate = getStrategyTiming().catchUpRate;
                 if (shadowVideo.paused && !shadowVideo.ended) {
                   void shadowVideo.play().catch(() => {});
                 }
               } catch {
                 // ignore
               }
-            } else if (lead > targetLeadMs + 1100) {
+            } else if (lead > targetLeadMs + 850) {
               shadowVideo.playbackRate = 1.0;
               if (!shadowVideo.paused) shadowVideo.pause();
-            } else if (lead < targetLeadMs - 350) {
-              shadowVideo.playbackRate = 1.26;
+            } else if (lead < targetLeadMs - 250) {
+              shadowVideo.playbackRate = getStrategyTiming().catchUpRate;
               if (shadowVideo.paused && !shadowVideo.ended) {
                 void shadowVideo.play().catch(() => {});
               }
@@ -2116,7 +2239,7 @@ export function startWebVideoSubtitleTap(
                 void shadowVideo.play().catch(() => {});
               }
             }
-          }, 350);
+          }, 250);
 
           beginSyncPrebuffer(video.currentTime);
         } catch {
@@ -2142,6 +2265,35 @@ export function startWebVideoSubtitleTap(
     ingestMediaSegment,
     setSyncOffsetMs: (offsetMs: number) => {
       currentSyncOffsetMs = clampSyncOffsetMs(offsetMs);
+    },
+    setSyncStrategy: (strategy: AsrSyncStrategy) => {
+      const next = normalizeSyncStrategy(strategy);
+      if (next === currentSyncStrategy) return;
+      currentSyncStrategy = next;
+      const refChunk = next === 'low_latency' ? 850 : next === 'high_accuracy' ? 2100 : 1250;
+      targetLeadMs = computeOptimalSyncLeadMs(
+        measuredLatencyMs > 0 ? measuredLatencyMs : 950,
+        refChunk,
+        undefined,
+        next
+      );
+      if (lookAheadActive && shadowVideo && !stopped) {
+        const mainMs = video.currentTime * 1000;
+        const lead = shadowVideo.currentTime * 1000 - mainMs;
+        if (lead < targetLeadMs - 400) {
+          shadowVideo.playbackRate = getStrategyTiming().catchUpRate;
+        } else if (lead > targetLeadMs + 900) {
+          shadowVideo.playbackRate = 1.0;
+          if (!shadowVideo.paused) shadowVideo.pause();
+        }
+      }
+      if (segmentCaptureMode) {
+        drainPendingUtterances();
+      }
+      emitSyncState();
+    },
+    setVadMode: (mode: AsrVadMode) => {
+      currentVadMode = normalizeVadMode(mode);
     },
     skipSyncWait: () => {
       finishSyncPrebuffer();
@@ -2214,24 +2366,83 @@ export function computeAdaptiveSubtitleChunkLimits(input: {
   isFp32: boolean;
   isLocalNative: boolean;
   measuredLatencyMs: number;
+  syncStrategy?: AsrSyncStrategy;
 }): AdaptiveSubtitleChunkLimits {
   const rate = Math.max(8000, Math.round(input.sampleRate));
   const heavy = input.isFp32 || (input.isLocalNative && input.measuredLatencyMs > 1100);
-  if (heavy) {
+  if (!input.syncStrategy) {
+    if (heavy) {
+      return {
+        minSpeechSamples: Math.round(rate * 1.25),
+        softSplitSamples: Math.round(rate * 2.45),
+        maxSpeechSamples: Math.round(rate * 4.2),
+        pauseFlushMs: 360,
+        maxWallMs: 4450,
+      };
+    }
     return {
-      minSpeechSamples: Math.round(rate * 1.25),
-      softSplitSamples: Math.round(rate * 2.45),
-      maxSpeechSamples: Math.round(rate * 4.2),
-      pauseFlushMs: 360,
-      maxWallMs: 4450,
+      minSpeechSamples: Math.round(rate * 0.78),
+      softSplitSamples: Math.round(rate * 1.32),
+      maxSpeechSamples: Math.round(rate * 2.3),
+      pauseFlushMs: 300,
+      maxWallMs: 2450,
+    };
+  }
+  const strat = normalizeSyncStrategy(input.syncStrategy);
+  if (strat === 'low_latency') {
+    return {
+      minSpeechSamples: Math.round(rate * (heavy ? 0.65 : 0.45)),
+      softSplitSamples: Math.round(rate * (heavy ? 1.15 : 0.85)),
+      maxSpeechSamples: Math.round(rate * (heavy ? 1.9 : 1.45)),
+      pauseFlushMs: heavy ? 190 : 150,
+      maxWallMs: heavy ? 2050 : 1580,
+    };
+  }
+  if (strat === 'high_accuracy') {
+    return {
+      minSpeechSamples: Math.round(rate * (heavy ? 1.3 : 0.95)),
+      softSplitSamples: Math.round(rate * (heavy ? 2.65 : 1.95)),
+      maxSpeechSamples: Math.round(rate * (heavy ? 4.5 : 3.6)),
+      pauseFlushMs: heavy ? 460 : 420,
+      maxWallMs: heavy ? 4700 : 3800,
+    };
+  }
+  if (strat === 'balanced') {
+    return {
+      minSpeechSamples: Math.round(rate * (heavy ? 1.05 : 0.68)),
+      softSplitSamples: Math.round(rate * (heavy ? 2.05 : 1.25)),
+      maxSpeechSamples: Math.round(rate * (heavy ? 3.4 : 2.15)),
+      pauseFlushMs: heavy ? 310 : 260,
+      maxWallMs: heavy ? 3550 : 2300,
+    };
+  }
+  // auto: dynamically tightens when fast or when RTT spikes to prevent backlog snowballing
+  const fast = input.measuredLatencyMs > 0 && input.measuredLatencyMs < 950 && !heavy;
+  const congested = input.measuredLatencyMs > 2200;
+  if (fast) {
+    return {
+      minSpeechSamples: Math.round(rate * 0.52),
+      softSplitSamples: Math.round(rate * 1.0),
+      maxSpeechSamples: Math.round(rate * 1.7),
+      pauseFlushMs: 185,
+      maxWallMs: 1850,
+    };
+  }
+  if (congested || heavy) {
+    return {
+      minSpeechSamples: Math.round(rate * (heavy ? 1.05 : 0.65)),
+      softSplitSamples: Math.round(rate * (heavy ? 2.0 : 1.2)),
+      maxSpeechSamples: Math.round(rate * (heavy ? 3.3 : 2.0)),
+      pauseFlushMs: heavy ? 300 : 220,
+      maxWallMs: heavy ? 3450 : 2150,
     };
   }
   return {
-    minSpeechSamples: Math.round(rate * 0.78),
-    softSplitSamples: Math.round(rate * 1.32),
-    maxSpeechSamples: Math.round(rate * 2.3),
-    pauseFlushMs: 300,
-    maxWallMs: 2450,
+    minSpeechSamples: Math.round(rate * 0.68),
+    softSplitSamples: Math.round(rate * 1.25),
+    maxSpeechSamples: Math.round(rate * 2.15),
+    pauseFlushMs: 250,
+    maxWallMs: 2300,
   };
 }
 

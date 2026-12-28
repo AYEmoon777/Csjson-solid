@@ -398,5 +398,35 @@ describe('liveSubtitle utilities', () => {
       ),
       true
     );
+
+    // Distinct syncStrategy profiles drive noticeably different chunk limits and look-ahead leads
+    const lowLat = computeAdaptiveSubtitleChunkLimits({
+      sampleRate: 16000,
+      isFp32: false,
+      isLocalNative: false,
+      measuredLatencyMs: 900,
+      syncStrategy: 'low_latency',
+    });
+    const bal = computeAdaptiveSubtitleChunkLimits({
+      sampleRate: 16000,
+      isFp32: false,
+      isLocalNative: false,
+      measuredLatencyMs: 900,
+      syncStrategy: 'balanced',
+    });
+    const highAcc = computeAdaptiveSubtitleChunkLimits({
+      sampleRate: 16000,
+      isFp32: false,
+      isLocalNative: false,
+      measuredLatencyMs: 900,
+      syncStrategy: 'high_accuracy',
+    });
+    assert.ok(lowLat.softSplitSamples < bal.softSplitSamples && bal.softSplitSamples < highAcc.softSplitSamples);
+    assert.ok(lowLat.pauseFlushMs < bal.pauseFlushMs && bal.pauseFlushMs < highAcc.pauseFlushMs);
+
+    const lowLead = computeOptimalSyncLeadMs(800, 850, undefined, 'low_latency');
+    const balLead = computeOptimalSyncLeadMs(800, 1250, undefined, 'balanced');
+    const highLead = computeOptimalSyncLeadMs(800, 1950, undefined, 'high_accuracy');
+    assert.ok(lowLead < balLead && balLead < highLead);
   });
 });

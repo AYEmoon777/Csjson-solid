@@ -100,7 +100,7 @@ class NativeAsrControlActivity : ComponentActivity() {
         val initialQuant = OpenAsrLocalRecognizer.normalizeQuant(
             intent.getStringExtra(EXTRA_OPENASR_QUANT) ?: OpenAsrLocalRecognizer.QUANT_Q4_K
         )
-        val initialOffsetMs = intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, 0).coerceIn(-6000, 6000)
+        val initialOffsetMs = intent.getIntExtra(EXTRA_SYNC_OFFSET_MS, 0).coerceIn(-20000, 20000)
         val githubRepo = intent.getStringExtra(EXTRA_GITHUB_REPO) ?: ""
 
         setContent {
@@ -651,10 +651,10 @@ private fun NativeAsrControlScreen(
                     Slider(
                         value = syncOffsetMs.toFloat(),
                         onValueChange = { raw ->
-                            val snapped = ((raw / 100f).roundToInt() * 100).coerceIn(-6000, 6000)
+                            val snapped = ((raw / 100f).roundToInt() * 100).coerceIn(-20000, 20000)
                             syncOffsetMs = snapped
                         },
-                        valueRange = -6000f..6000f,
+                        valueRange = -20000f..20000f,
                         steps = 0,
                         colors = SliderDefaults.colors(
                             thumbColor = MaterialTheme.colorScheme.secondary,
@@ -667,7 +667,7 @@ private fun NativeAsrControlScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = { syncOffsetMs = (syncOffsetMs - 200).coerceAtLeast(-6000) },
+                            onClick = { syncOffsetMs = (syncOffsetMs - 200).coerceAtLeast(-20000) },
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("-0.2s")
@@ -680,7 +680,7 @@ private fun NativeAsrControlScreen(
                             Text("归零")
                         }
                         OutlinedButton(
-                            onClick = { syncOffsetMs = (syncOffsetMs + 200).coerceAtMost(6000) },
+                            onClick = { syncOffsetMs = (syncOffsetMs + 200).coerceAtMost(20000) },
                             modifier = Modifier.weight(1f),
                         ) {
                             Text("+0.2s")

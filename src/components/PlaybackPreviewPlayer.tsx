@@ -457,6 +457,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   } | null>(null);
   const timelineHoldDelayRef = useRef<number | null>(null);
   const timelineHoldRepeatRef = useRef<number | null>(null);
+  const timelineHoldTicksRef = useRef(0);
   const timelineReadoutHoldRef = useRef<number | null>(null);
   const timelineReadoutHoldFiredRef = useRef(false);
   const timelineReadoutLastTapRef = useRef(0);
@@ -3601,6 +3602,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   ]);
 
   const stopTimelineHold = useCallback(() => {
+    timelineHoldTicksRef.current = 0;
     if (timelineHoldDelayRef.current !== null) {
       window.clearTimeout(timelineHoldDelayRef.current);
       timelineHoldDelayRef.current = null;
@@ -3645,22 +3647,24 @@ export const PlaybackPreviewPlayer = forwardRef<
 
   const stepSubtitleTimeline = useCallback(
     (deltaMs: number) => {
-      setSyncOffsetMs((v) => Math.max(-6000, Math.min(6000, v + deltaMs)));
+      setSyncOffsetMs((v) => Math.max(-20000, Math.min(20000, v + deltaMs)));
       pulseTimelineActive(1400);
     },
     [pulseTimelineActive]
   );
 
   const startTimelineArrowHold = useCallback(
-    (deltaMs: number) => {
+    (direction: -1 | 1) => {
       stopTimelineHold();
-      stepSubtitleTimeline(deltaMs);
+      stepSubtitleTimeline(direction * 200);
       timelineHoldDelayRef.current = window.setTimeout(() => {
         timelineHoldDelayRef.current = null;
         timelineHoldRepeatRef.current = window.setInterval(() => {
-          stepSubtitleTimeline(deltaMs);
-        }, 140);
-      }, 340);
+          const ticks = ++timelineHoldTicksRef.current;
+          const mag = ticks >= 10 ? 1000 : ticks >= 5 ? 500 : 200;
+          stepSubtitleTimeline(direction * mag);
+        }, 125);
+      }, 320);
     },
     [stepSubtitleTimeline, stopTimelineHold]
   );
@@ -4004,6 +4008,10 @@ export const PlaybackPreviewPlayer = forwardRef<
         asrUseItn,
         asrThreads,
         syncOffsetMs: syncOffsetMsRef.current,
+        syncStrategy: syncStrategyRef.current,
+        vadMode: vadModeRef.current,
+        streamingChunkMs: streamingChunkMsRef.current,
+        streamingOverlapMs: streamingOverlapMsRef.current,
         proxyMediaUrl,
         attachShadowMedia: (shadowVideo) => {
           if (isHlsJsStream) {
@@ -4100,10 +4108,18 @@ export const PlaybackPreviewPlayer = forwardRef<
     useProxy,
   ]);
 
-  // Apply lip-sync offset changes live without tearing down AudioContext or re-decoding segments
+  // Apply lip-sync offset, sync strategy, and VAD mode live without tearing down AudioContext or re-decoding segments
   useEffect(() => {
     webSubtitleTapRef.current?.setSyncOffsetMs?.(syncOffsetMs);
   }, [syncOffsetMs]);
+
+  useEffect(() => {
+    webSubtitleTapRef.current?.setSyncStrategy?.(syncStrategy);
+  }, [syncStrategy]);
+
+  useEffect(() => {
+    webSubtitleTapRef.current?.setVadMode?.(vadMode);
+  }, [vadMode]);
 
   // Keep SolidJS telemetry island updated outside React's render phase
   useEffect(() => {
@@ -6620,13 +6636,13 @@ export const PlaybackPreviewPlayer = forwardRef<
                       type="button"
                       data-testid="subtitle-timeline-minus-btn"
                       data-no-yt-drag="true"
-                      disabled={syncOffsetMs <= -6000}
+                      disabled={syncOffsetMs <= -20000}
                       aria-label="字幕延后 0.2 秒"
-                      title="字幕延后 0.2s（长按连续调整）"
+                      title="字幕延后 0.2s（长按自动加速）"
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        if (syncOffsetMs <= -6000) return;
-                        startTimelineArrowHold(-200);
+                        if (syncOffsetMs <= -20000) return;
+                        startTimelineArrowHold(-1);
                       }}
                       onPointerUp={(e) => {
                         e.stopPropagation();
@@ -6684,7 +6700,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         e.stopPropagation();
                         lockSubtitleTimeline();
                       }}
-                      className={`h-7 min-w-[44px] px-1.5 inline-flex items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums select-none hover:bg-white/10 active:scale-95 transition-colors ${
+                      className={`h-7 min-w-[50px] px-1.5 inline-flex items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums select-none hover:bg-white/10 active:scale-95 transition-colors ${
                         syncOffsetMs > 0
                           ? 'text-sky-200'
                           : syncOffsetMs < 0
@@ -6699,13 +6715,13 @@ export const PlaybackPreviewPlayer = forwardRef<
                       type="button"
                       data-testid="subtitle-timeline-plus-btn"
                       data-no-yt-drag="true"
-                      disabled={syncOffsetMs >= 6000}
+                      disabled={syncOffsetMs >= 20000}
                       aria-label="字幕提前 0.2 秒"
-                      title="字幕提前 0.2s（长按连续调整）"
+                      title="字幕提前 0.2s（长按自动加速）"
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        if (syncOffsetMs >= 6000) return;
-                        startTimelineArrowHold(200);
+                        if (syncOffsetMs >= 20000) return;
+                        startTimelineArrowHold(1);
                       }}
                       onPointerUp={(e) => {
                         e.stopPropagation();
@@ -9091,7 +9107,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           <div className="flex items-center justify-between text-[9px]">
                             <span className="text-slate-300 font-medium">音画同步策略</span>
                             <span className="text-slate-400 tabular-nums">
-                              目标预读 {(activeSyncProfile.baseLeadMs / 1000).toFixed(1)}s · 分片 {(activeSyncProfile.softSplitMs / 1000).toFixed(1)}s
+                              预读 {(activeSyncProfile.baseLeadMs / 1000).toFixed(1)}s · 分片 {(activeSyncProfile.softSplitMs / 1000).toFixed(1)}s · 停留 {(activeSyncProfile.holdAfterMs / 1000).toFixed(1)}s
                             </span>
                           </div>
                           <div className="grid grid-cols-4 gap-1">
@@ -9113,10 +9129,10 @@ export const PlaybackPreviewPlayer = forwardRef<
                           </div>
                         </div>
 
-                        {/* Live Lip-Sync Offset Slider (-6000ms .. +6000ms) */}
+                        {/* Live Lip-Sync Offset Slider (-20000ms .. +20000ms) */}
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[9px]">
-                            <span className="text-slate-300 font-medium">实时唇音偏移（免重载生效）</span>
+                            <span className="text-slate-300 font-medium">实时唇音偏移（±20s 免重载）</span>
                             <span className="font-mono tabular-nums text-sky-300">
                               {formatSyncOffsetLabel(syncOffsetMs)}
                             </span>
@@ -9124,15 +9140,15 @@ export const PlaybackPreviewPlayer = forwardRef<
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => setSyncOffsetMs((v) => Math.max(-6000, v - 200))}
+                              onClick={() => setSyncOffsetMs((v) => Math.max(-20000, v - 200))}
                               className="rounded bg-slate-950/80 border border-white/10 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/10 shrink-0"
                             >
                               -0.2s
                             </button>
                             <input
                               type="range"
-                              min={-6000}
-                              max={6000}
+                              min={-20000}
+                              max={20000}
                               step={100}
                               value={syncOffsetMs}
                               onChange={(e) => setSyncOffsetMs(Number(e.target.value))}
@@ -9140,7 +9156,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                             />
                             <button
                               type="button"
-                              onClick={() => setSyncOffsetMs((v) => Math.min(6000, v + 200))}
+                              onClick={() => setSyncOffsetMs((v) => Math.min(20000, v + 200))}
                               className="rounded bg-slate-950/80 border border-white/10 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/10 shrink-0"
                             >
                               +0.2s

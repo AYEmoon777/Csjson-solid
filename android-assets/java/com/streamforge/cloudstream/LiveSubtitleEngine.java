@@ -619,7 +619,7 @@ public class LiveSubtitleEngine {
     }
 
     public static int clampSyncOffsetMs(int raw) {
-        return Math.max(-6000, Math.min(6000, raw));
+        return Math.max(-20000, Math.min(20000, raw));
     }
 
     public static int clampStreamingChunkMs(int raw) {
@@ -1015,27 +1015,39 @@ public class LiveSubtitleEngine {
 
         if (SYNC_STRATEGY_LOW_LATENCY.equals(strat)) {
             if (!streaming) {
-                minMs = Math.max(600, Math.round(minMs * 0.80f));
-                softMs = Math.max(minMs + 300, Math.round(softMs * 0.78f));
-                maxMs = Math.max(softMs + 400, Math.round(maxMs * 0.78f));
+                minMs = Math.max(450, Math.round(minMs * 0.62f));
+                softMs = Math.max(minMs + 260, Math.round(softMs * 0.62f));
+                maxMs = Math.max(softMs + 340, Math.round(maxMs * 0.62f));
             }
-            pauseMs = Math.max(200, Math.round(pauseMs * 0.82f));
-            margin = Math.max(320, margin - 220);
-            baseLead = Math.max(1500, Math.round(baseLead * 0.82f));
-            minLead = Math.max(1400, Math.round(minLead * 0.82f));
-            preDisp = Math.max(110, preDisp - 50);
+            pauseMs = Math.max(150, Math.round(pauseMs * 0.58f));
+            margin = Math.max(220, Math.round(margin * 0.58f));
+            baseLead = Math.max(1100, Math.round(baseLead * 0.58f));
+            minLead = Math.max(900, Math.round(minLead * 0.58f));
+            maxLead = Math.max(3200, Math.round(maxLead * 0.68f));
+            preDisp = Math.max(110, preDisp - 70);
+            holdAfter = Math.max(180, holdAfter - 300);
+        } else if (SYNC_STRATEGY_BALANCED.equals(strat)) {
+            if (!streaming) {
+                minMs = Math.max(650, Math.round(minMs * 0.90f));
+                softMs = Math.max(minMs + 300, Math.round(softMs * 0.92f));
+                maxMs = Math.max(softMs + 450, Math.round(maxMs * 0.90f));
+            }
+            pauseMs = Math.max(220, Math.round(pauseMs * 0.90f));
+            baseLead = Math.max(1800, Math.round(baseLead * 0.88f));
+            minLead = Math.max(1400, Math.round(minLead * 0.88f));
+            holdAfter = Math.max(340, Math.round(holdAfter * 0.86f));
         } else if (SYNC_STRATEGY_HIGH_ACCURACY.equals(strat)) {
             if (!streaming) {
-                minMs = Math.round(minMs * 1.18f);
-                softMs = Math.round(softMs * 1.22f);
-                maxMs = Math.min(4800, Math.round(maxMs * 1.25f));
+                minMs = Math.round(minMs * 1.28f);
+                softMs = Math.round(softMs * 1.35f);
+                maxMs = Math.min(5000, Math.round(maxMs * 1.35f));
             }
-            pauseMs = Math.min(450, pauseMs + 60);
-            margin += 360;
-            baseLead = Math.min(9600, baseLead + 700);
-            maxLead = Math.min(10500, maxLead + 1000);
-            preDisp += 40;
-            holdAfter += 120;
+            pauseMs = Math.min(500, pauseMs + 110);
+            margin += 420;
+            baseLead = Math.min(9600, Math.round(baseLead * 1.28f));
+            maxLead = Math.min(10800, maxLead + 1200);
+            preDisp += 60;
+            holdAfter = Math.min(1020, holdAfter + 280);
         }
 
         return new SyncProfile(
@@ -1413,7 +1425,10 @@ public class LiveSubtitleEngine {
                         SpeechChunk chunk = takeNextSpeechChunk(gen);
                         if (chunk == null || gen != sessionGeneration || !enabled || released) continue;
                         long livePos = latestMainPlayPosMs;
-                        if (lookAheadActive && livePos >= 0L && chunk.endMediaMs >= 0L && chunk.endMediaMs < livePos - 450L) {
+                        long staleCutoff = SYNC_STRATEGY_LOW_LATENCY.equals(syncStrategy)
+                                ? 150L
+                                : (SYNC_STRATEGY_HIGH_ACCURACY.equals(syncStrategy) ? 750L : 350L);
+                        if (lookAheadActive && livePos >= 0L && chunk.endMediaMs >= 0L && chunk.endMediaMs < livePos - staleCutoff) {
                             continue;
                         }
                         int activeChunkGen = chunkGen.get();
@@ -1500,7 +1515,7 @@ public class LiveSubtitleEngine {
         startVadCollectorThread(gen);
 
         final String endpoint = cloudEndpoint;
-        int workerCount = 2;
+        int workerCount = 3;
         Thread[] workers = new Thread[workerCount];
         for (int w = 0; w < workerCount; w++) {
             final int workerIdx = w;
@@ -1970,7 +1985,10 @@ public class LiveSubtitleEngine {
                 SpeechChunk got = speechChunkQueue.poll(250L, TimeUnit.MILLISECONDS);
                 if (got == null) continue;
                 long livePos = latestMainPlayPosMs;
-                if (lookAheadActive && livePos >= 0L && got.endMediaMs >= 0L && got.endMediaMs < livePos - 450L) {
+                long staleCutoff = SYNC_STRATEGY_LOW_LATENCY.equals(syncStrategy)
+                        ? 150L
+                        : (SYNC_STRATEGY_HIGH_ACCURACY.equals(syncStrategy) ? 750L : 350L);
+                if (lookAheadActive && livePos >= 0L && got.endMediaMs >= 0L && got.endMediaMs < livePos - staleCutoff) {
                     continue;
                 }
                 return got;

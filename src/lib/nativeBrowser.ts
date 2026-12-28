@@ -2212,7 +2212,7 @@ export async function openNativeAsrControlPanel(options?: {
       ...(res.precision ? { precision: res.precision } : {}),
       ...(res.openAsrQuant ? { openAsrQuant: res.openAsrQuant } : {}),
       ...(typeof res.syncOffsetMs === 'number' && Number.isFinite(res.syncOffsetMs)
-        ? { syncOffsetMs: Math.max(-6000, Math.min(6000, Math.round(res.syncOffsetMs))) }
+        ? { syncOffsetMs: Math.max(-20000, Math.min(20000, Math.round(res.syncOffsetMs))) }
         : {}),
     };
   } catch {

@@ -64,8 +64,8 @@ test('normalizers and clamps sanitize invalid inputs cleanly', () => {
   assert.equal(normalizeSyncStrategy('high_accuracy'), 'high_accuracy');
   assert.equal(normalizeSyncStrategy('other'), 'auto');
 
-  assert.equal(clampSyncOffsetMs(-8000), -6000);
-  assert.equal(clampSyncOffsetMs(7500), 6000);
+  assert.equal(clampSyncOffsetMs(-25000), -20000);
+  assert.equal(clampSyncOffsetMs(25000), 20000);
   assert.equal(clampSyncOffsetMs(150.4), 150);
   assert.equal(clampSyncOffsetMs(Number.NaN), 0);
 
@@ -84,8 +84,8 @@ test('normalizers and clamps sanitize invalid inputs cleanly', () => {
   assert.equal(formatCompactSyncOffset(0), '0.0s');
   assert.equal(formatCompactSyncOffset(400), '+0.4s');
   assert.equal(formatCompactSyncOffset(-600), '-0.6s');
-  assert.equal(formatCompactSyncOffset(8000), '+6.0s');
-  assert.equal(formatCompactSyncOffset(-8000), '-6.0s');
+  assert.equal(formatCompactSyncOffset(25000), '+20.0s');
+  assert.equal(formatCompactSyncOffset(-25000), '-20.0s');
 });
 
 test('computeSyncProfilePreview scales look-ahead lead monotonically by model & precision', () => {

@@ -164,7 +164,7 @@ export function normalizeSyncStrategy(raw: unknown): AsrSyncStrategy {
 
 export function clampSyncOffsetMs(raw: unknown): number {
   const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : 0;
-  return Math.max(-6000, Math.min(6000, n));
+  return Math.max(-20000, Math.min(20000, n));
 }
 
 export function clampStreamingChunkMs(raw: unknown): number {
@@ -364,23 +364,33 @@ export function computeSyncProfilePreview(params: {
   }
 
   if (syncStrategy === 'low_latency') {
-    softSplit = Math.max(600, Math.round(softSplit * 0.78));
-    maxSpeech = Math.max(softSplit + 450, Math.round(maxSpeech * 0.8));
-    pauseFlush = Math.max(170, Math.round(pauseFlush * 0.78));
-    baseLead = Math.max(1400, Math.round(baseLead * 0.76));
-    minLead = Math.max(1200, Math.round(minLead * 0.75));
-    safetyMargin = Math.max(320, Math.round(safetyMargin * 0.75));
-    preDisplay = Math.max(120, preDisplay - 40);
-    holdAfter = Math.max(320, holdAfter - 120);
+    softSplit = Math.max(550, Math.round(softSplit * 0.62));
+    minSpeech = Math.max(420, Math.round(minSpeech * 0.62));
+    maxSpeech = Math.max(softSplit + 350, Math.round(maxSpeech * 0.62));
+    pauseFlush = Math.max(140, Math.round(pauseFlush * 0.56));
+    baseLead = Math.max(1100, Math.round(baseLead * 0.58));
+    minLead = Math.max(900, Math.round(minLead * 0.58));
+    maxLead = Math.max(3200, Math.round(maxLead * 0.68));
+    safetyMargin = Math.max(220, Math.round(safetyMargin * 0.58));
+    preDisplay = Math.max(110, preDisplay - 70);
+    holdAfter = Math.max(180, holdAfter - 320);
+  } else if (syncStrategy === 'balanced') {
+    softSplit = Math.max(850, Math.round(softSplit * 0.92));
+    maxSpeech = Math.max(softSplit + 500, Math.round(maxSpeech * 0.9));
+    pauseFlush = Math.max(220, Math.round(pauseFlush * 0.9));
+    baseLead = Math.max(1800, Math.round(baseLead * 0.88));
+    minLead = Math.max(1400, Math.round(minLead * 0.88));
+    preDisplay = Math.max(180, preDisplay);
+    holdAfter = Math.max(360, Math.round(holdAfter * 0.88));
   } else if (syncStrategy === 'high_accuracy') {
-    softSplit = Math.min(3400, Math.round(softSplit * 1.28));
-    maxSpeech = Math.min(4800, Math.round(maxSpeech * 1.26));
-    pauseFlush = Math.min(500, Math.round(pauseFlush * 1.25));
-    baseLead = Math.min(9200, Math.round(baseLead * 1.24));
-    maxLead = Math.min(10200, Math.round(maxLead * 1.2));
-    safetyMargin = Math.min(1300, Math.round(safetyMargin * 1.25));
-    preDisplay = Math.min(320, preDisplay + 40);
-    holdAfter = Math.min(820, holdAfter + 120);
+    softSplit = Math.min(3600, Math.round(softSplit * 1.38));
+    maxSpeech = Math.min(5000, Math.round(maxSpeech * 1.35));
+    pauseFlush = Math.min(520, Math.round(pauseFlush * 1.38));
+    baseLead = Math.min(9200, Math.round(baseLead * 1.32));
+    maxLead = Math.min(10500, Math.round(maxLead * 1.25));
+    safetyMargin = Math.min(1300, Math.round(safetyMargin * 1.3));
+    preDisplay = Math.min(340, preDisplay + 60);
+    holdAfter = Math.min(1020, holdAfter + 280);
   }
 
   return {
