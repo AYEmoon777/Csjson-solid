@@ -95,17 +95,25 @@ public final class CrashLogManager {
     }
 
     public static void recordLifecycleBreadcrumb(Context context, String state) {
+        recordLifecycleBreadcrumb(context, state, false);
+    }
+
+    public static void recordLifecycleBreadcrumb(Context context, String state, boolean syncFlush) {
         Context ctx = context != null ? context.getApplicationContext() : sAppContext;
         if (ctx == null || state == null) return;
         String clean = truncate(sanitizeSecrets(state.trim()), 240);
         if (clean.isEmpty() || clean.equals(sLastBreadcrumb)) return;
         sLastBreadcrumb = clean;
         try {
-            ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            SharedPreferences.Editor editor = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
                     .putString(KEY_LAST_BREADCRUMB, clean)
-                    .putLong(KEY_LAST_BREADCRUMB_TS, System.currentTimeMillis())
-                    .apply();
+                    .putLong(KEY_LAST_BREADCRUMB_TS, System.currentTimeMillis());
+            if (syncFlush) {
+                editor.commit();
+            } else {
+                editor.apply();
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -151,6 +159,18 @@ public final class CrashLogManager {
                     if (reason == 15 || reason == 16) {
                         continue;
                     }
+                    String desc = info.getDescription();
+                    String procName = info.getProcessName();
+                    // Skip benign Chromium WebView isolated renderer child reclamation ("isolated not needed")
+                    if (reason == ApplicationExitInfo.REASON_OTHER && info.getStatus() == 0) {
+                        String lowerDesc = desc != null ? desc.toLowerCase(Locale.ROOT) : "";
+                        String lowerProc = procName != null ? procName.toLowerCase(Locale.ROOT) : "";
+                        if (lowerDesc.contains("isolated not needed")
+                                || lowerProc.contains(":sandboxed_process")
+                                || lowerProc.contains("webview_service")) {
+                            continue;
+                        }
+                    }
 
                     String reasonZh = formatExitReasonZh(reason);
                     String importanceZh = formatImportanceZh(info.getImportance());
@@ -166,7 +186,6 @@ public final class CrashLogManager {
                     if (!importanceZh.isEmpty()) {
                         msg.append(" · 进程状态: ").append(importanceZh);
                     }
-                    String desc = info.getDescription();
                     if (desc != null && !desc.trim().isEmpty()) {
                         msg.append(" · ").append(desc.trim());
                     }
@@ -174,6 +193,9 @@ public final class CrashLogManager {
                     StringBuilder details = new StringBuilder();
                     details.append("exitReason=").append(reason).append(" (").append(reasonZh).append(")\n");
                     details.append("status=").append(info.getStatus()).append(" · importance=").append(info.getImportance()).append(" (").append(importanceZh).append(")\n");
+                    if (procName != null && !procName.trim().isEmpty()) {
+                        details.append("process=").append(procName.trim()).append("\n");
+                    }
                     details.append("pssKB=").append(info.getPss()).append(" · rssKB=").append(info.getRss()).append(" · pid=").append(info.getPid()).append("\n");
                     if (!lastBreadcrumb.isEmpty() && lastBreadcrumbTs > 0L && Math.abs(ts - lastBreadcrumbTs) <= 6L * 3600_000L) {
                         details.append("lastState=").append(lastBreadcrumb).append(" (@").append(formatIsoMs(lastBreadcrumbTs)).append(")\n");

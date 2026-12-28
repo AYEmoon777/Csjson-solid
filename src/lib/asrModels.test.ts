@@ -13,13 +13,17 @@ import {
   clampStreamingOverlapMs,
   clampSyncOffsetMs,
   computeSyncProfilePreview,
+  createDefaultSubtitleModelState,
   formatCompactSyncOffset,
   formatSyncOffsetLabel,
+  loadCachedSubtitleModelState,
+  mapNativeSubtitleModelInfo,
   normalizeAsrLanguage,
   normalizeLocalModel,
   normalizeOpenAsrQuant,
   normalizeSyncStrategy,
   normalizeVadMode,
+  saveCachedSubtitleModelState,
   stitchStreamingOverlap,
 } from './asrModels';
 
@@ -442,4 +446,78 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(exportModelsYml.includes('masterofaudio2077/sensevoice-small-anime-ja'));
   assert.ok(exportModelsYml.includes('models-sensevoice-anime-ja'));
   assert.ok(exportModelsYml.includes('FunAudioLLM/SenseVoice'));
+
+  // Ensure Kirinki JNI uses unified CMake shared-STL linkage instead of mixed static/shared flags
+  const kirinkiCmake = fs.readFileSync(
+    path.join(root, 'android-assets/native/kirinki-jni/CMakeLists.txt'),
+    'utf8'
+  );
+  assert.ok(kirinkiCmake.includes('CMAKE_CXX_STANDARD 20'));
+  assert.ok(kirinkiCmake.includes('target_link_libraries(kirinki_jni PRIVATE kirinki)'));
+  assert.ok(buildApkYml.includes('-DANDROID_STL=c++_shared'));
+  assert.ok(kirinkiJava.includes('System.loadLibrary("c++_shared")'));
+  assert.ok(kirinkiJava.includes('LIBRARY_LOCK'));
+
+  const crashLogManagerJava = fs.readFileSync(
+    path.join(root, 'android-assets/java/com/streamforge/cloudstream/CrashLogManager.java'),
+    'utf8'
+  );
+  assert.ok(crashLogManagerJava.includes('isolated not needed'));
+  assert.ok(crashLogManagerJava.includes('recordLifecycleBreadcrumb(Context context, String state, boolean syncFlush)'));
+});
+
+test('subtitle model cache round-trip resets transient download states and maps native info', () => {
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: unknown }).localStorage;
+  (globalThis as { localStorage?: unknown }).localStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      store.set(k, v);
+    },
+    removeItem: (k: string) => {
+      store.delete(k);
+    },
+  };
+
+  try {
+    assert.equal(createDefaultSubtitleModelState().downloaded, false);
+    assert.equal(loadCachedSubtitleModelState(), null);
+    const mapped = mapNativeSubtitleModelInfo({
+      downloaded: true,
+      int8Downloaded: true,
+      downloading: true,
+      progress: 64,
+      status: '下载中 64%',
+      kirinkiAvailable: true,
+      kirinkiDownloaded: true,
+      kirinkiDownloading: true,
+      kirinkiProgress: 80,
+      kirinkiStatus: '下载中',
+      kirinkiArch: 'aarch64-v8a-fp16',
+      activeProvider: 'kirinki_global',
+    });
+    assert.equal(mapped.downloaded, true);
+    assert.equal(mapped.int8Downloaded, true);
+    assert.equal(mapped.kirinkiAvailable, true);
+    assert.equal(mapped.kirinkiDownloaded, true);
+    assert.equal(mapped.activeProvider, 'kirinki_global');
+    assert.equal(mapped.kirinkiArch, 'aarch64-v8a-fp16');
+
+    saveCachedSubtitleModelState(mapped);
+    const restored = loadCachedSubtitleModelState();
+    assert.ok(restored);
+    assert.equal(restored.downloaded, true);
+    assert.equal(restored.kirinkiDownloaded, true);
+    assert.equal(restored.activeProvider, 'kirinki_global');
+    assert.equal(restored.downloading, false);
+    assert.equal(restored.kirinkiDownloading, false);
+    assert.equal(restored.progress, 0);
+    assert.equal(restored.status, '');
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    } else {
+      (globalThis as { localStorage?: unknown }).localStorage = prevStorage;
+    }
+  }
 });

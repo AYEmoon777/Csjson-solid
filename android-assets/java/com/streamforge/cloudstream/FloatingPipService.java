@@ -5421,6 +5421,15 @@ public class FloatingPipService extends Service {
         sSubtitleCloudEndpoint = cloudEndpoint != null ? cloudEndpoint.trim() : "";
         sSubtitleSyncEnabled = syncEnabled;
         sSubtitleKaraokeEnabled = karaokeEnabled;
+        CrashLogManager.recordLifecycleBreadcrumb(
+                this,
+                (isDockedMode ? "docked_" : "overlay_")
+                        + (sPlaying ? "playing" : "paused")
+                        + " sub=" + (enabled ? "on" : "off")
+                        + " model=" + sSubtitleLocalModel
+                        + " fg=" + (foregroundStarted ? "1" : "0"),
+                true
+        );
         ensureSubtitleEngine();
         if (subtitleEngine != null) {
             subtitleEngine.setEngineConfig(

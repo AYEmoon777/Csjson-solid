@@ -85,8 +85,13 @@ import {
   STREAMING_CHUNK_OPTIONS,
   STREAMING_OVERLAP_OPTIONS,
   computeSyncProfilePreview,
+  createDefaultSubtitleModelState,
   formatCompactSyncOffset,
   formatSyncOffsetLabel,
+  loadCachedSubtitleModelState,
+  mapNativeSubtitleModelInfo,
+  saveCachedSubtitleModelState,
+  type SubtitleModelState,
 } from '../lib/asrModels';
 import {
   createSolidSubtitleOverlayStore,
@@ -520,69 +525,25 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [cloudTesting, setCloudTesting] = useState(false);
   const [nativeAndroidSdk, setNativeAndroidSdk] = useState(0);
   const [nativeAndroidRelease, setNativeAndroidRelease] = useState('');
-  const [subtitleModelState, setSubtitleModelState] = useState({
-    sherpaAvailable: true,
-    downloaded: false,
-    downloading: false,
-    progress: 0,
-    status: '',
-    sizeBytes: 0,
-    int8Downloaded: false,
-    fp32Downloaded: false,
-    int8SizeBytes: 0,
-    fp32SizeBytes: 0,
-    downloadingPrecision: '' as 'int8' | 'fp32' | '',
-    downloadingVariant: '' as 'official' | 'anime_ja' | '',
-    animeInt8Downloaded: false,
-    animeFp32Downloaded: false,
-    animeInt8SizeBytes: 0,
-    animeFp32SizeBytes: 0,
-    openAsrAvailable: false,
-    openAsrLoadError: '',
-    openAsrDownloaded: false,
-    openAsrQ4kDownloaded: false,
-    openAsrQ80Downloaded: false,
-    openAsrFp16Downloaded: false,
-    openAsrQ4kSizeBytes: 0,
-    openAsrQ80SizeBytes: 0,
-    openAsrFp16SizeBytes: 0,
-    openAsrDownloading: false,
-    openAsrProgress: 0,
-    openAsrStatus: '',
-    openAsrDownloadingQuant: '' as OpenAsrQuant | '',
-    openAsrSizeBytes: 0,
-    openAsrArch: '',
-    openAsrThreads: 0,
-    openAsrLastInferMs: 0,
-    openAsrLastAvgRtf: 0,
-    tinyAsrAvailable: false,
-    tinyAsrDownloaded: false,
-    tinyAsrDownloading: false,
-    tinyAsrProgress: 0,
-    tinyAsrStatus: '',
-    tinyAsrSizeBytes: 0,
-    tinyAsrArch: '',
-    tinyAsrThreads: 0,
-    tinyAsrLastInferMs: 0,
-    tinyAsrLastAvgRtf: 0,
-    kirinkiAvailable: false,
-    kirinkiLoadError: '',
-    kirinkiDownloaded: false,
-    kirinkiDownloading: false,
-    kirinkiProgress: 0,
-    kirinkiStatus: '',
-    kirinkiSizeBytes: 0,
-    kirinkiArch: '',
-    kirinkiThreads: 0,
-    kirinkiLastInferMs: 0,
-    kirinkiLastAvgRtf: 0,
-    activeProvider: '',
-    activeThreads: 0,
-    lastInferMs: 0,
-    lastAvgRtf: 0,
-    deviceRamMb: 0,
-    lowRamForFp32: false,
-  });
+  const [modelStatusSynced, setModelStatusSynced] = useState<boolean>(() =>
+    Boolean(loadCachedSubtitleModelState())
+  );
+  const [subtitleModelState, setSubtitleModelState] = useState<SubtitleModelState>(
+    () => loadCachedSubtitleModelState() ?? createDefaultSubtitleModelState()
+  );
+  const applySubtitleModelInfo = useCallback(
+    (
+      info: Partial<SubtitleModelState> & { androidSdk?: number; androidRelease?: string }
+    ) => {
+      if (info.androidSdk && info.androidSdk > 0) setNativeAndroidSdk(info.androidSdk);
+      if (info.androidRelease) setNativeAndroidRelease(info.androidRelease);
+      const next = mapNativeSubtitleModelInfo(info);
+      setSubtitleModelState(next);
+      setModelStatusSynced(true);
+      saveCachedSubtitleModelState(next);
+    },
+    []
+  );
   const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<string | null>(null);
   const [subtitleJa, setSubtitleJa] = useState('');
   const [subtitleZh, setSubtitleZh] = useState('');
@@ -3743,82 +3704,16 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [stopTimelineHold, stopTimelineReadoutHold]);
 
-  // Query native Android SDK version & offline local model status (all 5 engines)
+  // Query native Android SDK version & offline local model status (all 6 models) immediately on availability or panel open
   useEffect(() => {
-    if (!nativeFloatingPipAvailable || !subtitleEnabled) return;
+    if (!nativeFloatingPipAvailable) return;
     let cancelled = false;
     const syncModelStatus = async () => {
       const info = await manageNativeSubtitleModel('status');
       if (cancelled || !info) return;
-      if (info.androidSdk > 0) setNativeAndroidSdk(info.androidSdk);
-      if (info.androidRelease) setNativeAndroidRelease(info.androidRelease);
-      setSubtitleModelState({
-        sherpaAvailable: info.sherpaAvailable,
-        downloaded: info.downloaded,
-        downloading: info.downloading,
-        progress: info.progress,
-        status: info.status,
-        sizeBytes: info.sizeBytes,
-        int8Downloaded: info.int8Downloaded,
-        fp32Downloaded: info.fp32Downloaded,
-        int8SizeBytes: info.int8SizeBytes,
-        fp32SizeBytes: info.fp32SizeBytes,
-        downloadingPrecision: info.downloadingPrecision,
-        downloadingVariant: info.downloadingVariant,
-        animeInt8Downloaded: info.animeInt8Downloaded,
-        animeFp32Downloaded: info.animeFp32Downloaded,
-        animeInt8SizeBytes: info.animeInt8SizeBytes,
-        animeFp32SizeBytes: info.animeFp32SizeBytes,
-        openAsrAvailable: info.openAsrAvailable,
-        openAsrLoadError: info.openAsrLoadError || '',
-        openAsrDownloaded: info.openAsrDownloaded,
-        openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
-        openAsrQ80Downloaded: info.openAsrQ80Downloaded,
-        openAsrFp16Downloaded: info.openAsrFp16Downloaded,
-        openAsrQ4kSizeBytes: info.openAsrQ4kSizeBytes,
-        openAsrQ80SizeBytes: info.openAsrQ80SizeBytes,
-        openAsrFp16SizeBytes: info.openAsrFp16SizeBytes,
-        openAsrDownloading: info.openAsrDownloading,
-        openAsrProgress: info.openAsrProgress,
-        openAsrStatus: info.openAsrStatus,
-        openAsrDownloadingQuant: info.openAsrDownloadingQuant,
-        openAsrSizeBytes: info.openAsrSizeBytes,
-        openAsrArch: info.openAsrArch || '',
-        openAsrThreads: info.openAsrThreads || 0,
-        openAsrLastInferMs: info.openAsrLastInferMs || 0,
-        openAsrLastAvgRtf: info.openAsrLastAvgRtf || 0,
-        tinyAsrAvailable: info.tinyAsrAvailable,
-        tinyAsrDownloaded: info.tinyAsrDownloaded,
-        tinyAsrDownloading: info.tinyAsrDownloading,
-        tinyAsrProgress: info.tinyAsrProgress,
-        tinyAsrStatus: info.tinyAsrStatus,
-        tinyAsrSizeBytes: info.tinyAsrSizeBytes,
-        tinyAsrArch: info.tinyAsrArch || '',
-        tinyAsrThreads: info.tinyAsrThreads || 0,
-        tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
-        tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
-        kirinkiAvailable: info.kirinkiAvailable,
-        kirinkiLoadError: info.kirinkiLoadError || '',
-        kirinkiDownloaded: info.kirinkiDownloaded,
-        kirinkiDownloading: info.kirinkiDownloading,
-        kirinkiProgress: info.kirinkiProgress,
-        kirinkiStatus: info.kirinkiStatus,
-        kirinkiSizeBytes: info.kirinkiSizeBytes,
-        kirinkiArch: info.kirinkiArch || '',
-        kirinkiThreads: info.kirinkiThreads || 0,
-        kirinkiLastInferMs: info.kirinkiLastInferMs || 0,
-        kirinkiLastAvgRtf: info.kirinkiLastAvgRtf || 0,
-        activeProvider: info.activeProvider || '',
-        activeThreads: info.activeThreads || 0,
-        lastInferMs: info.lastInferMs || 0,
-        lastAvgRtf: info.lastAvgRtf || 0,
-        deviceRamMb: info.deviceRamMb || 0,
-        lowRamForFp32: Boolean(info.lowRamForFp32),
-      });
+      applySubtitleModelInfo(info);
     };
-    const initTimer = window.setTimeout(() => {
-      if (!cancelled) void syncModelStatus();
-    }, 280);
+    void syncModelStatus();
     const anyDownloading =
       subtitleModelState.downloading ||
       subtitleModelState.openAsrDownloading ||
@@ -3831,16 +3726,17 @@ export const PlaybackPreviewPlayer = forwardRef<
       : null;
     return () => {
       cancelled = true;
-      window.clearTimeout(initTimer);
       if (poll !== null) window.clearInterval(poll);
     };
   }, [
     nativeFloatingPipAvailable,
+    showSubtitlePanel,
     subtitleEnabled,
     subtitleModelState.downloading,
     subtitleModelState.openAsrDownloading,
     subtitleModelState.tinyAsrDownloading,
     subtitleModelState.kirinkiDownloading,
+    applySubtitleModelInfo,
   ]);
 
   // Push subtitle configuration (mode, font size, engine, local model & precision, peripheral params, sync & karaoke) to native ExoPlayer engine
@@ -4321,69 +4217,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
     const info = await manageNativeSubtitleModel('status').catch(() => null);
     if (info) {
-      setSubtitleModelState({
-        sherpaAvailable: info.sherpaAvailable,
-        downloaded: info.downloaded,
-        downloading: info.downloading,
-        progress: info.progress,
-        status: info.status,
-        sizeBytes: info.sizeBytes,
-        int8Downloaded: info.int8Downloaded,
-        fp32Downloaded: info.fp32Downloaded,
-        int8SizeBytes: info.int8SizeBytes,
-        fp32SizeBytes: info.fp32SizeBytes,
-        downloadingPrecision: info.downloadingPrecision,
-        downloadingVariant: info.downloadingVariant,
-        animeInt8Downloaded: info.animeInt8Downloaded,
-        animeFp32Downloaded: info.animeFp32Downloaded,
-        animeInt8SizeBytes: info.animeInt8SizeBytes,
-        animeFp32SizeBytes: info.animeFp32SizeBytes,
-        openAsrAvailable: info.openAsrAvailable,
-        openAsrLoadError: info.openAsrLoadError || '',
-        openAsrDownloaded: info.openAsrDownloaded,
-        openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
-        openAsrQ80Downloaded: info.openAsrQ80Downloaded,
-        openAsrFp16Downloaded: info.openAsrFp16Downloaded,
-        openAsrQ4kSizeBytes: info.openAsrQ4kSizeBytes,
-        openAsrQ80SizeBytes: info.openAsrQ80SizeBytes,
-        openAsrFp16SizeBytes: info.openAsrFp16SizeBytes,
-        openAsrDownloading: info.openAsrDownloading,
-        openAsrProgress: info.openAsrProgress,
-        openAsrStatus: info.openAsrStatus,
-        openAsrDownloadingQuant: info.openAsrDownloadingQuant,
-        openAsrSizeBytes: info.openAsrSizeBytes,
-        openAsrArch: info.openAsrArch || '',
-        openAsrThreads: info.openAsrThreads || 0,
-        openAsrLastInferMs: info.openAsrLastInferMs || 0,
-        openAsrLastAvgRtf: info.openAsrLastAvgRtf || 0,
-        tinyAsrAvailable: info.tinyAsrAvailable,
-        tinyAsrDownloaded: info.tinyAsrDownloaded,
-        tinyAsrDownloading: info.tinyAsrDownloading,
-        tinyAsrProgress: info.tinyAsrProgress,
-        tinyAsrStatus: info.tinyAsrStatus,
-        tinyAsrSizeBytes: info.tinyAsrSizeBytes,
-        tinyAsrArch: info.tinyAsrArch || '',
-        tinyAsrThreads: info.tinyAsrThreads || 0,
-        tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
-        tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
-        kirinkiAvailable: info.kirinkiAvailable,
-        kirinkiLoadError: info.kirinkiLoadError || '',
-        kirinkiDownloaded: info.kirinkiDownloaded,
-        kirinkiDownloading: info.kirinkiDownloading,
-        kirinkiProgress: info.kirinkiProgress,
-        kirinkiStatus: info.kirinkiStatus,
-        kirinkiSizeBytes: info.kirinkiSizeBytes,
-        kirinkiArch: info.kirinkiArch || '',
-        kirinkiThreads: info.kirinkiThreads || 0,
-        kirinkiLastInferMs: info.kirinkiLastInferMs || 0,
-        kirinkiLastAvgRtf: info.kirinkiLastAvgRtf || 0,
-        activeProvider: info.activeProvider || '',
-        activeThreads: info.activeThreads || 0,
-        lastInferMs: info.lastInferMs || 0,
-        lastAvgRtf: info.lastAvgRtf || 0,
-        deviceRamMb: info.deviceRamMb || 0,
-        lowRamForFp32: Boolean(info.lowRamForFp32),
-      });
+      applySubtitleModelInfo(info);
     }
   }
 
@@ -4765,71 +4599,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         : {}),
     });
     if (!info) return;
-    if (info.androidSdk > 0) setNativeAndroidSdk(info.androidSdk);
-    if (info.androidRelease) setNativeAndroidRelease(info.androidRelease);
-    setSubtitleModelState({
-      sherpaAvailable: info.sherpaAvailable,
-      downloaded: info.downloaded,
-      downloading: info.downloading,
-      progress: info.progress,
-      status: info.status,
-      sizeBytes: info.sizeBytes,
-      int8Downloaded: info.int8Downloaded,
-      fp32Downloaded: info.fp32Downloaded,
-      int8SizeBytes: info.int8SizeBytes,
-      fp32SizeBytes: info.fp32SizeBytes,
-      downloadingPrecision: info.downloadingPrecision,
-      downloadingVariant: info.downloadingVariant,
-      animeInt8Downloaded: info.animeInt8Downloaded,
-      animeFp32Downloaded: info.animeFp32Downloaded,
-      animeInt8SizeBytes: info.animeInt8SizeBytes,
-      animeFp32SizeBytes: info.animeFp32SizeBytes,
-      openAsrAvailable: info.openAsrAvailable,
-      openAsrLoadError: info.openAsrLoadError || '',
-      openAsrDownloaded: info.openAsrDownloaded,
-      openAsrQ4kDownloaded: info.openAsrQ4kDownloaded,
-      openAsrQ80Downloaded: info.openAsrQ80Downloaded,
-      openAsrFp16Downloaded: info.openAsrFp16Downloaded,
-      openAsrQ4kSizeBytes: info.openAsrQ4kSizeBytes,
-      openAsrQ80SizeBytes: info.openAsrQ80SizeBytes,
-      openAsrFp16SizeBytes: info.openAsrFp16SizeBytes,
-      openAsrDownloading: info.openAsrDownloading,
-      openAsrProgress: info.openAsrProgress,
-      openAsrStatus: info.openAsrStatus,
-      openAsrDownloadingQuant: info.openAsrDownloadingQuant,
-      openAsrSizeBytes: info.openAsrSizeBytes,
-      openAsrArch: info.openAsrArch || '',
-      openAsrThreads: info.openAsrThreads || 0,
-      openAsrLastInferMs: info.openAsrLastInferMs || 0,
-      openAsrLastAvgRtf: info.openAsrLastAvgRtf || 0,
-      tinyAsrAvailable: info.tinyAsrAvailable,
-      tinyAsrDownloaded: info.tinyAsrDownloaded,
-      tinyAsrDownloading: info.tinyAsrDownloading,
-      tinyAsrProgress: info.tinyAsrProgress,
-      tinyAsrStatus: info.tinyAsrStatus,
-      tinyAsrSizeBytes: info.tinyAsrSizeBytes,
-      tinyAsrArch: info.tinyAsrArch || '',
-      tinyAsrThreads: info.tinyAsrThreads || 0,
-      tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
-      tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
-      kirinkiAvailable: info.kirinkiAvailable,
-      kirinkiLoadError: info.kirinkiLoadError || '',
-      kirinkiDownloaded: info.kirinkiDownloaded,
-      kirinkiDownloading: info.kirinkiDownloading,
-      kirinkiProgress: info.kirinkiProgress,
-      kirinkiStatus: info.kirinkiStatus,
-      kirinkiSizeBytes: info.kirinkiSizeBytes,
-      kirinkiArch: info.kirinkiArch || '',
-      kirinkiThreads: info.kirinkiThreads || 0,
-      kirinkiLastInferMs: info.kirinkiLastInferMs || 0,
-      kirinkiLastAvgRtf: info.kirinkiLastAvgRtf || 0,
-      activeProvider: info.activeProvider || '',
-      activeThreads: info.activeThreads || 0,
-      lastInferMs: info.lastInferMs || 0,
-      lastAvgRtf: info.lastAvgRtf || 0,
-      deviceRamMb: info.deviceRamMb || 0,
-      lowRamForFp32: Boolean(info.lowRamForFp32),
-    });
+    applySubtitleModelInfo(info);
   }
 
   async function handleCopySubtitleHistory() {
@@ -8136,6 +7906,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             modelDownloaded: anyNativeLocalReady,
           });
           const showModelDownloadPrompt =
+            modelStatusSynced &&
             isNativeSubtitle &&
             !anyNativeLocalReady &&
             !anyModelDownloading &&
@@ -9075,9 +8846,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                                         ? ` · ${subtitleModelState.activeProvider.toUpperCase()}×${subtitleModelState.activeThreads}`
                                         : ''
                                     }${subtitleModelState.lastInferMs > 0 ? ` · ${subtitleModelState.lastInferMs}ms` : ''}`
-                                  : subtitleLocalModel === 'streaming_sensevoice'
-                                    ? '复用原版模型（尚未下载）'
-                                    : '未下载'}
+                                  : !modelStatusSynced
+                                    ? '检测状态中...'
+                                    : subtitleLocalModel === 'streaming_sensevoice'
+                                      ? '复用原版模型（尚未下载）'
+                                      : '未下载'}
                               </span>
                               {ready ? (
                                 <button
@@ -9189,7 +8962,9 @@ export const PlaybackPreviewPlayer = forwardRef<
                                     ? ` · ${subtitleModelState.openAsrArch}×${subtitleModelState.openAsrThreads}`
                                     : ''
                                 }${subtitleModelState.openAsrLastInferMs > 0 ? ` · ${subtitleModelState.openAsrLastInferMs}ms` : ''}`
-                              : '未下载'}
+                              : !modelStatusSynced
+                                ? '检测状态中...'
+                                : '未下载'}
                           </span>
                           {openAsrActiveDownloaded ? (
                             <button
@@ -9273,7 +9048,9 @@ export const PlaybackPreviewPlayer = forwardRef<
                                     ? ` · ${subtitleModelState.tinyAsrLastInferMs}ms`
                                     : ''
                                 }`
-                              : '未下载'}
+                              : !modelStatusSynced
+                                ? '检测状态中...'
+                                : '未下载'}
                           </span>
                           {subtitleModelState.tinyAsrDownloaded ? (
                             <button
@@ -9339,7 +9116,9 @@ export const PlaybackPreviewPlayer = forwardRef<
                                     ? ` · ${subtitleModelState.kirinkiLastInferMs}ms`
                                     : ''
                                 }`
-                              : '未下载'}
+                              : !modelStatusSynced
+                                ? '检测状态中...'
+                                : '未下载'}
                           </span>
                           {subtitleModelState.kirinkiDownloaded ? (
                             <button

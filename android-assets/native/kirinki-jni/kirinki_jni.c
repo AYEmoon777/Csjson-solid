@@ -191,6 +191,7 @@ Java_com_streamforge_cloudstream_KirinkiLocalRecognizer_nativeCreate(
 
     kirinki_isa_info_t info;
     memset(&info, 0, sizeof(info));
+    info.struct_size = (uint32_t)sizeof(info);
     if (kirinki_isa_info(&info) == KIRINKI_OK) {
         const char *isa = (info.isa_name && info.isa_name[0]) ? info.isa_name : fallback_arch_tag();
         snprintf(h->isa_name, sizeof(h->isa_name), "%s", isa);

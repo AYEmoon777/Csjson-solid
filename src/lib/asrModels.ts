@@ -467,3 +467,257 @@ export function formatCompactSyncOffset(offsetMs: number): string {
   const sec = (clamped / 1000).toFixed(1);
   return clamped > 0 ? `+${sec}s` : `${sec}s`;
 }
+
+export const SUBTITLE_MODEL_CACHE_KEY = 'cloudstream_subtitle_model_cache_v1';
+
+export interface SubtitleModelState {
+  sherpaAvailable: boolean;
+  downloaded: boolean;
+  downloading: boolean;
+  progress: number;
+  status: string;
+  sizeBytes: number;
+  int8Downloaded: boolean;
+  fp32Downloaded: boolean;
+  int8SizeBytes: number;
+  fp32SizeBytes: number;
+  downloadingPrecision: SenseVoicePrecision | '';
+  downloadingVariant: 'official' | 'anime_ja' | '';
+  animeInt8Downloaded: boolean;
+  animeFp32Downloaded: boolean;
+  animeInt8SizeBytes: number;
+  animeFp32SizeBytes: number;
+  openAsrAvailable: boolean;
+  openAsrLoadError: string;
+  openAsrDownloaded: boolean;
+  openAsrQ4kDownloaded: boolean;
+  openAsrQ80Downloaded: boolean;
+  openAsrFp16Downloaded: boolean;
+  openAsrQ4kSizeBytes: number;
+  openAsrQ80SizeBytes: number;
+  openAsrFp16SizeBytes: number;
+  openAsrDownloading: boolean;
+  openAsrProgress: number;
+  openAsrStatus: string;
+  openAsrDownloadingQuant: OpenAsrQuant | '';
+  openAsrSizeBytes: number;
+  openAsrArch: string;
+  openAsrThreads: number;
+  openAsrLastInferMs: number;
+  openAsrLastAvgRtf: number;
+  tinyAsrAvailable: boolean;
+  tinyAsrDownloaded: boolean;
+  tinyAsrDownloading: boolean;
+  tinyAsrProgress: number;
+  tinyAsrStatus: string;
+  tinyAsrSizeBytes: number;
+  tinyAsrArch: string;
+  tinyAsrThreads: number;
+  tinyAsrLastInferMs: number;
+  tinyAsrLastAvgRtf: number;
+  kirinkiAvailable: boolean;
+  kirinkiLoadError: string;
+  kirinkiDownloaded: boolean;
+  kirinkiDownloading: boolean;
+  kirinkiProgress: number;
+  kirinkiStatus: string;
+  kirinkiSizeBytes: number;
+  kirinkiArch: string;
+  kirinkiThreads: number;
+  kirinkiLastInferMs: number;
+  kirinkiLastAvgRtf: number;
+  activeProvider: string;
+  activeThreads: number;
+  lastInferMs: number;
+  lastAvgRtf: number;
+  deviceRamMb: number;
+  lowRamForFp32: boolean;
+}
+
+export function createDefaultSubtitleModelState(): SubtitleModelState {
+  return {
+    sherpaAvailable: true,
+    downloaded: false,
+    downloading: false,
+    progress: 0,
+    status: '',
+    sizeBytes: 0,
+    int8Downloaded: false,
+    fp32Downloaded: false,
+    int8SizeBytes: 0,
+    fp32SizeBytes: 0,
+    downloadingPrecision: '',
+    downloadingVariant: '',
+    animeInt8Downloaded: false,
+    animeFp32Downloaded: false,
+    animeInt8SizeBytes: 0,
+    animeFp32SizeBytes: 0,
+    openAsrAvailable: false,
+    openAsrLoadError: '',
+    openAsrDownloaded: false,
+    openAsrQ4kDownloaded: false,
+    openAsrQ80Downloaded: false,
+    openAsrFp16Downloaded: false,
+    openAsrQ4kSizeBytes: 0,
+    openAsrQ80SizeBytes: 0,
+    openAsrFp16SizeBytes: 0,
+    openAsrDownloading: false,
+    openAsrProgress: 0,
+    openAsrStatus: '',
+    openAsrDownloadingQuant: '',
+    openAsrSizeBytes: 0,
+    openAsrArch: '',
+    openAsrThreads: 0,
+    openAsrLastInferMs: 0,
+    openAsrLastAvgRtf: 0,
+    tinyAsrAvailable: false,
+    tinyAsrDownloaded: false,
+    tinyAsrDownloading: false,
+    tinyAsrProgress: 0,
+    tinyAsrStatus: '',
+    tinyAsrSizeBytes: 0,
+    tinyAsrArch: '',
+    tinyAsrThreads: 0,
+    tinyAsrLastInferMs: 0,
+    tinyAsrLastAvgRtf: 0,
+    kirinkiAvailable: false,
+    kirinkiLoadError: '',
+    kirinkiDownloaded: false,
+    kirinkiDownloading: false,
+    kirinkiProgress: 0,
+    kirinkiStatus: '',
+    kirinkiSizeBytes: 0,
+    kirinkiArch: '',
+    kirinkiThreads: 0,
+    kirinkiLastInferMs: 0,
+    kirinkiLastAvgRtf: 0,
+    activeProvider: '',
+    activeThreads: 0,
+    lastInferMs: 0,
+    lastAvgRtf: 0,
+    deviceRamMb: 0,
+    lowRamForFp32: false,
+  };
+}
+
+export function mapNativeSubtitleModelInfo(
+  info: Partial<SubtitleModelState> | null | undefined
+): SubtitleModelState {
+  const base = createDefaultSubtitleModelState();
+  if (!info || typeof info !== 'object') return base;
+  return {
+    ...base,
+    sherpaAvailable: typeof info.sherpaAvailable === 'boolean' ? info.sherpaAvailable : base.sherpaAvailable,
+    downloaded: Boolean(info.downloaded),
+    downloading: Boolean(info.downloading),
+    progress: typeof info.progress === 'number' ? info.progress : 0,
+    status: typeof info.status === 'string' ? info.status : '',
+    sizeBytes: typeof info.sizeBytes === 'number' ? info.sizeBytes : 0,
+    int8Downloaded: Boolean(info.int8Downloaded),
+    fp32Downloaded: Boolean(info.fp32Downloaded),
+    int8SizeBytes: typeof info.int8SizeBytes === 'number' ? info.int8SizeBytes : 0,
+    fp32SizeBytes: typeof info.fp32SizeBytes === 'number' ? info.fp32SizeBytes : 0,
+    downloadingPrecision:
+      info.downloadingPrecision === 'int8' || info.downloadingPrecision === 'fp32'
+        ? info.downloadingPrecision
+        : '',
+    downloadingVariant:
+      info.downloadingVariant === 'official' || info.downloadingVariant === 'anime_ja'
+        ? info.downloadingVariant
+        : '',
+    animeInt8Downloaded: Boolean(info.animeInt8Downloaded),
+    animeFp32Downloaded: Boolean(info.animeFp32Downloaded),
+    animeInt8SizeBytes: typeof info.animeInt8SizeBytes === 'number' ? info.animeInt8SizeBytes : 0,
+    animeFp32SizeBytes: typeof info.animeFp32SizeBytes === 'number' ? info.animeFp32SizeBytes : 0,
+    openAsrAvailable: Boolean(info.openAsrAvailable),
+    openAsrLoadError: info.openAsrLoadError || '',
+    openAsrDownloaded: Boolean(info.openAsrDownloaded),
+    openAsrQ4kDownloaded: Boolean(info.openAsrQ4kDownloaded),
+    openAsrQ80Downloaded: Boolean(info.openAsrQ80Downloaded),
+    openAsrFp16Downloaded: Boolean(info.openAsrFp16Downloaded),
+    openAsrQ4kSizeBytes: typeof info.openAsrQ4kSizeBytes === 'number' ? info.openAsrQ4kSizeBytes : 0,
+    openAsrQ80SizeBytes: typeof info.openAsrQ80SizeBytes === 'number' ? info.openAsrQ80SizeBytes : 0,
+    openAsrFp16SizeBytes: typeof info.openAsrFp16SizeBytes === 'number' ? info.openAsrFp16SizeBytes : 0,
+    openAsrDownloading: Boolean(info.openAsrDownloading),
+    openAsrProgress: typeof info.openAsrProgress === 'number' ? info.openAsrProgress : 0,
+    openAsrStatus: typeof info.openAsrStatus === 'string' ? info.openAsrStatus : '',
+    openAsrDownloadingQuant:
+      info.openAsrDownloadingQuant === 'q4_k' ||
+      info.openAsrDownloadingQuant === 'q8_0' ||
+      info.openAsrDownloadingQuant === 'fp16'
+        ? info.openAsrDownloadingQuant
+        : '',
+    openAsrSizeBytes: typeof info.openAsrSizeBytes === 'number' ? info.openAsrSizeBytes : 0,
+    openAsrArch: info.openAsrArch || '',
+    openAsrThreads: info.openAsrThreads || 0,
+    openAsrLastInferMs: info.openAsrLastInferMs || 0,
+    openAsrLastAvgRtf: info.openAsrLastAvgRtf || 0,
+    tinyAsrAvailable: Boolean(info.tinyAsrAvailable),
+    tinyAsrDownloaded: Boolean(info.tinyAsrDownloaded),
+    tinyAsrDownloading: Boolean(info.tinyAsrDownloading),
+    tinyAsrProgress: typeof info.tinyAsrProgress === 'number' ? info.tinyAsrProgress : 0,
+    tinyAsrStatus: typeof info.tinyAsrStatus === 'string' ? info.tinyAsrStatus : '',
+    tinyAsrSizeBytes: typeof info.tinyAsrSizeBytes === 'number' ? info.tinyAsrSizeBytes : 0,
+    tinyAsrArch: info.tinyAsrArch || '',
+    tinyAsrThreads: info.tinyAsrThreads || 0,
+    tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
+    tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
+    kirinkiAvailable: Boolean(info.kirinkiAvailable),
+    kirinkiLoadError: info.kirinkiLoadError || '',
+    kirinkiDownloaded: Boolean(info.kirinkiDownloaded),
+    kirinkiDownloading: Boolean(info.kirinkiDownloading),
+    kirinkiProgress: typeof info.kirinkiProgress === 'number' ? info.kirinkiProgress : 0,
+    kirinkiStatus: typeof info.kirinkiStatus === 'string' ? info.kirinkiStatus : '',
+    kirinkiSizeBytes: typeof info.kirinkiSizeBytes === 'number' ? info.kirinkiSizeBytes : 0,
+    kirinkiArch: info.kirinkiArch || '',
+    kirinkiThreads: info.kirinkiThreads || 0,
+    kirinkiLastInferMs: info.kirinkiLastInferMs || 0,
+    kirinkiLastAvgRtf: info.kirinkiLastAvgRtf || 0,
+    activeProvider: info.activeProvider || '',
+    activeThreads: info.activeThreads || 0,
+    lastInferMs: info.lastInferMs || 0,
+    lastAvgRtf: info.lastAvgRtf || 0,
+    deviceRamMb: info.deviceRamMb || 0,
+    lowRamForFp32: Boolean(info.lowRamForFp32),
+  };
+}
+
+export function loadCachedSubtitleModelState(): SubtitleModelState | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(SUBTITLE_MODEL_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SubtitleModelState>;
+    const mapped = mapNativeSubtitleModelInfo(parsed);
+    return {
+      ...mapped,
+      downloading: false,
+      progress: 0,
+      status: '',
+      downloadingPrecision: '',
+      downloadingVariant: '',
+      openAsrDownloading: false,
+      openAsrProgress: 0,
+      openAsrStatus: '',
+      openAsrDownloadingQuant: '',
+      tinyAsrDownloading: false,
+      tinyAsrProgress: 0,
+      tinyAsrStatus: '',
+      kirinkiDownloading: false,
+      kirinkiProgress: 0,
+      kirinkiStatus: '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedSubtitleModelState(state: SubtitleModelState): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(SUBTITLE_MODEL_CACHE_KEY, JSON.stringify(state));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+

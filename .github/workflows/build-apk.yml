@@ -364,7 +364,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/kirinki-jni
-          key: kirinki-jni-v1-ndk27-${{ hashFiles('android-assets/native/kirinki-jni/**') }}
+          key: kirinki-jni-v2-ndk27-${{ hashFiles('android-assets/native/kirinki-jni/**') }}
 
       - name: Build Kirinki-Global native JNI library (arm64-v8a)
         run: |
@@ -396,48 +396,31 @@ jobs:
             sdkmanager "cmake;3.22.1"
             CMAKE_BIN="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmake/3.22.1/bin/cmake"
           fi
-          echo "Building Kirinki-Global (Feanor-Labs/kirinki) with NDK=$NDK_DIR CMAKE=$CMAKE_BIN"
+          echo "Building Kirinki-Global (Feanor-Labs/kirinki) JNI via CMake with NDK=$NDK_DIR CMAKE=$CMAKE_BIN"
 
           KIRINKI_SRC="/tmp/kirinki-src"
           KIRINKI_BUILD="/tmp/kirinki-build"
           rm -rf "$KIRINKI_SRC" "$KIRINKI_BUILD"
           git clone --depth 1 https://github.com/Feanor-Labs/kirinki.git "$KIRINKI_SRC"
 
-          "$CMAKE_BIN" -S "$KIRINKI_SRC/cpp" -B "$KIRINKI_BUILD" \
+          "$CMAKE_BIN" -S android-assets/native/kirinki-jni -B "$KIRINKI_BUILD" \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DKIRINKI_CPP_DIR="$KIRINKI_SRC/cpp" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
             -DANDROID_STL=c++_shared \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DKIRINKI_BUILD_SHARED=OFF \
-            -DKIRINKI_BUILD_CLI=OFF \
-            -DKIRINKI_BUILD_TESTS=OFF \
-            -DKIRINKI_ENABLE_WERROR=OFF
+            -DCMAKE_BUILD_TYPE=Release
 
-          "$CMAKE_BIN" --build "$KIRINKI_BUILD" --target kirinki --config Release -j "$(nproc || echo 2)"
+          "$CMAKE_BIN" --build "$KIRINKI_BUILD" --target kirinki_jni --config Release -j "$(nproc || echo 2)"
 
-          KIRINKI_JNI_OBJ="/tmp/kirinki_jni.o"
-          "$TOOLCHAIN/aarch64-linux-android24-clang" \
-            -std=gnu11 -fPIC -O3 -Wall -Wextra \
-            -I"$KIRINKI_SRC/cpp/include" \
-            -c android-assets/native/kirinki-jni/kirinki_jni.c \
-            -o "$KIRINKI_JNI_OBJ"
+          BUILT_SO=$(find "$KIRINKI_BUILD" -maxdepth 2 -name "libkirinki_jni.so" | head -n 1 || true)
+          if [ -z "$BUILT_SO" ] || [ ! -f "$BUILT_SO" ]; then
+            echo "::error::CMake build did not produce libkirinki_jni.so"
+            exit 1
+          fi
 
           mkdir -p .cache/kirinki-jni/arm64-v8a
-          "$TOOLCHAIN/aarch64-linux-android24-clang++" \
-            -shared -fPIC -O3 \
-            "$KIRINKI_JNI_OBJ" \
-            "$KIRINKI_BUILD/libkirinki.a" \
-            -L"$NDK_SYSROOT_LIB" \
-            -Wl,-soname,libkirinki_jni.so \
-            -Wl,--gc-sections \
-            -Wl,-z,max-page-size=16384 \
-            -Wl,--version-script=android-assets/native/kirinki-jni/exports.map \
-            -Wl,--no-undefined \
-            -lc++_shared -llog -lm -ldl -lc \
-            -o "$ARM64_SO"
-
-          rm -f "$KIRINKI_JNI_OBJ"
+          cp -f "$BUILT_SO" "$ARM64_SO"
           "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
           if [ -f "$NDK_SYSROOT_LIB/libc++_shared.so" ]; then
             cp -f "$NDK_SYSROOT_LIB/libc++_shared.so" ".cache/kirinki-jni/arm64-v8a/libc++_shared.so"
@@ -445,6 +428,11 @@ jobs:
 
           echo "Kirinki-Global JNI ELF NEEDED libraries:"
           "$TOOLCHAIN/llvm-readelf" -d "$ARM64_SO" | grep -E "NEEDED|SONAME" || true
+          if ! "$TOOLCHAIN/llvm-readelf" -d "$ARM64_SO" | grep -q "libc++_shared.so"; then
+            echo "::error::Expected libc++_shared.so in NEEDED section of ${ARM64_SO}"
+            rm -f "$ARM64_SO"
+            exit 1
+          fi
           for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
             if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$ARM64_SO" | grep -q "Java_com_streamforge_cloudstream_KirinkiLocalRecognizer_${sym}"; then
               echo "::error::Missing Kirinki JNI symbol ${sym} in ${ARM64_SO}"

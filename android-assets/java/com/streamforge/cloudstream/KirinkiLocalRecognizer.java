@@ -57,6 +57,7 @@ public final class KirinkiLocalRecognizer {
     private static volatile String sDownloadStatus = "";
     private static volatile Thread sDownloadThread = null;
     private static final CopyOnWriteArrayList<DownloadListener> sListeners = new CopyOnWriteArrayList<>();
+    private static final Object LIBRARY_LOCK = new Object();
     private static volatile Boolean sLibraryAvailableCache = null;
     private static volatile String sLibraryLoadError = "";
 
@@ -108,17 +109,28 @@ public final class KirinkiLocalRecognizer {
     public static boolean isLibraryAvailable() {
         Boolean cached = sLibraryAvailableCache;
         if (cached != null) return cached;
-        boolean ok;
-        try {
-            System.loadLibrary("kirinki_jni");
-            ok = true;
-            sLibraryLoadError = "";
-        } catch (Throwable t) {
-            ok = false;
-            sLibraryLoadError = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+        synchronized (LIBRARY_LOCK) {
+            cached = sLibraryAvailableCache;
+            if (cached != null) return cached;
+            boolean ok;
+            try {
+                try {
+                    System.loadLibrary("c++_shared");
+                } catch (Throwable ignored) {
+                }
+                System.loadLibrary("kirinki_jni");
+                ok = true;
+                sLibraryLoadError = "";
+            } catch (Throwable t) {
+                ok = false;
+                String msg = t.getMessage();
+                sLibraryLoadError = (msg != null && !msg.trim().isEmpty())
+                        ? msg.trim()
+                        : t.getClass().getSimpleName();
+            }
+            sLibraryAvailableCache = ok;
+            return ok;
         }
-        sLibraryAvailableCache = ok;
-        return ok;
     }
 
     public static String getLibraryLoadError() {
