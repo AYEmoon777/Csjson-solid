@@ -359,6 +359,102 @@ jobs:
           ls -lh .cache/openasr-jni/arm64-v8a/
           rm -rf "$OPENASR_SRC"
 
+      - name: Restore cached Kirinki-Global native library (libkirinki_jni.so)
+        id: kirinki-cache
+        uses: actions/cache@v4
+        with:
+          path: .cache/kirinki-jni
+          key: kirinki-jni-v1-ndk27-${{ hashFiles('android-assets/native/kirinki-jni/**') }}
+
+      - name: Build Kirinki-Global native JNI library (arm64-v8a)
+        run: |
+          set -euo pipefail
+          ARM64_SO=".cache/kirinki-jni/arm64-v8a/libkirinki_jni.so"
+          if [ -f "$ARM64_SO" ] && [ "$(stat -c%s "$ARM64_SO" 2>/dev/null || echo 0)" -gt 100000 ]; then
+            echo "Reusing cached Kirinki-Global native JNI library:"
+            ls -lh .cache/kirinki-jni/arm64-v8a/
+            exit 0
+          fi
+
+          NDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/27.2.12479018"
+          if [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            sdkmanager "ndk;27.2.12479018"
+          fi
+          if [ ! -d "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            echo "::error::Android NDK 27.2.12479018 could not be installed"
+            exit 1
+          fi
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          NDK_SYSROOT_LIB="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android"
+
+          CMAKE_BIN=$(command -v cmake || true)
+          if [ -z "$CMAKE_BIN" ]; then
+            CMAKE_BIN=$(ls "${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmake/"*/bin/cmake 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$CMAKE_BIN" ]; then
+            echo "Installing Android SDK CMake..."
+            sdkmanager "cmake;3.22.1"
+            CMAKE_BIN="${ANDROID_HOME:-/usr/local/lib/android/sdk}/cmake/3.22.1/bin/cmake"
+          fi
+          echo "Building Kirinki-Global (Feanor-Labs/kirinki) with NDK=$NDK_DIR CMAKE=$CMAKE_BIN"
+
+          KIRINKI_SRC="/tmp/kirinki-src"
+          KIRINKI_BUILD="/tmp/kirinki-build"
+          rm -rf "$KIRINKI_SRC" "$KIRINKI_BUILD"
+          git clone --depth 1 https://github.com/Feanor-Labs/kirinki.git "$KIRINKI_SRC"
+
+          "$CMAKE_BIN" -S "$KIRINKI_SRC/cpp" -B "$KIRINKI_BUILD" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DKIRINKI_BUILD_SHARED=OFF \
+            -DKIRINKI_BUILD_CLI=OFF \
+            -DKIRINKI_BUILD_TESTS=OFF \
+            -DKIRINKI_ENABLE_WERROR=OFF
+
+          "$CMAKE_BIN" --build "$KIRINKI_BUILD" --target kirinki --config Release -j "$(nproc || echo 2)"
+
+          KIRINKI_JNI_OBJ="/tmp/kirinki_jni.o"
+          "$TOOLCHAIN/aarch64-linux-android24-clang" \
+            -std=gnu11 -fPIC -O3 -Wall -Wextra \
+            -I"$KIRINKI_SRC/cpp/include" \
+            -c android-assets/native/kirinki-jni/kirinki_jni.c \
+            -o "$KIRINKI_JNI_OBJ"
+
+          mkdir -p .cache/kirinki-jni/arm64-v8a
+          "$TOOLCHAIN/aarch64-linux-android24-clang++" \
+            -shared -fPIC -O3 \
+            "$KIRINKI_JNI_OBJ" \
+            "$KIRINKI_BUILD/libkirinki.a" \
+            -L"$NDK_SYSROOT_LIB" \
+            -Wl,-soname,libkirinki_jni.so \
+            -Wl,--gc-sections \
+            -Wl,-z,max-page-size=16384 \
+            -Wl,--version-script=android-assets/native/kirinki-jni/exports.map \
+            -Wl,--no-undefined \
+            -lc++_shared -llog -lm -ldl -lc \
+            -o "$ARM64_SO"
+
+          rm -f "$KIRINKI_JNI_OBJ"
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded "$ARM64_SO"
+          if [ -f "$NDK_SYSROOT_LIB/libc++_shared.so" ]; then
+            cp -f "$NDK_SYSROOT_LIB/libc++_shared.so" ".cache/kirinki-jni/arm64-v8a/libc++_shared.so"
+          fi
+
+          echo "Kirinki-Global JNI ELF NEEDED libraries:"
+          "$TOOLCHAIN/llvm-readelf" -d "$ARM64_SO" | grep -E "NEEDED|SONAME" || true
+          for sym in nativeCreate nativeTranscribePcm16 nativeGetRuntimeInfo nativeRelease; do
+            if ! "$TOOLCHAIN/llvm-nm" -D --defined-only "$ARM64_SO" | grep -q "Java_com_streamforge_cloudstream_KirinkiLocalRecognizer_${sym}"; then
+              echo "::error::Missing Kirinki JNI symbol ${sym} in ${ARM64_SO}"
+              rm -f "$ARM64_SO"
+              exit 1
+            fi
+          done
+          ls -lh .cache/kirinki-jni/arm64-v8a/
+          rm -rf "$KIRINKI_SRC" "$KIRINKI_BUILD"
+
       - name: Generate and sync Android Gradle project
         env:
           CI: 'true'
@@ -397,6 +493,16 @@ jobs:
             ls -lh android/app/src/main/jniLibs/arm64-v8a/
           else
             echo "::warning::OpenASR arm64 native library (.cache/openasr-jni/arm64-v8a/libopenasr_jni.so) was not built; APK will fall back to Sherpa-ONNX for OpenASR."
+          fi
+          if [ -f ".cache/kirinki-jni/arm64-v8a/libkirinki_jni.so" ]; then
+            mkdir -p android/app/src/main/jniLibs/arm64-v8a
+            cp -f ".cache/kirinki-jni/arm64-v8a/libkirinki_jni.so" "android/app/src/main/jniLibs/arm64-v8a/libkirinki_jni.so"
+            if [ ! -f "android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so" ] && [ -f ".cache/kirinki-jni/arm64-v8a/libc++_shared.so" ]; then
+              cp -f ".cache/kirinki-jni/arm64-v8a/libc++_shared.so" "android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so"
+            fi
+            echo "Bundled arm64-v8a libkirinki_jni.so into android/app/src/main/jniLibs/arm64-v8a/"
+          else
+            echo "::warning::Kirinki-Global arm64 native library (.cache/kirinki-jni/arm64-v8a/libkirinki_jni.so) was not built; APK will fall back to Sherpa-ONNX for Kirinki-Global."
           fi
           if [ -d "android-assets/res" ]; then
             cp -rf android-assets/res/* android/app/src/main/res/
@@ -798,9 +904,13 @@ jobs:
             "$BUILD_TOOLS_DIR/aapt" dump badging "$SIGNED_APK" | head -n 5 || true
           fi
           echo "Verifying native ASR .so libraries inside signed Debug APK:"
-          unzip -l "$SIGNED_APK" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(openasr|tinyasr|sherpa|c\+\+_shared)" || true
+          unzip -l "$SIGNED_APK" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(openasr|kirinki|tinyasr|sherpa|c\+\+_shared)" || true
           if ! unzip -l "$SIGNED_APK" | grep -q "lib/arm64-v8a/libopenasr_jni.so"; then
             echo "::error::lib/arm64-v8a/libopenasr_jni.so is missing from $SIGNED_APK"
+            exit 1
+          fi
+          if ! unzip -l "$SIGNED_APK" | grep -q "lib/arm64-v8a/libkirinki_jni.so"; then
+            echo "::error::lib/arm64-v8a/libkirinki_jni.so is missing from $SIGNED_APK"
             exit 1
           fi
 
@@ -893,9 +1003,13 @@ jobs:
             "$BUILD_TOOLS_DIR/aapt" dump badging "$SIGNED_APK" | head -n 5 || true
           fi
           echo "Verifying native ASR .so libraries inside signed Release APK:"
-          unzip -l "$SIGNED_APK" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(openasr|tinyasr|sherpa|c\+\+_shared)" || true
+          unzip -l "$SIGNED_APK" | grep -E "lib/(arm64-v8a|armeabi-v7a)/lib(openasr|kirinki|tinyasr|sherpa|c\+\+_shared)" || true
           if ! unzip -l "$SIGNED_APK" | grep -q "lib/arm64-v8a/libopenasr_jni.so"; then
             echo "::error::lib/arm64-v8a/libopenasr_jni.so is missing from $SIGNED_APK"
+            exit 1
+          fi
+          if ! unzip -l "$SIGNED_APK" | grep -q "lib/arm64-v8a/libkirinki_jni.so"; then
+            echo "::error::lib/arm64-v8a/libkirinki_jni.so is missing from $SIGNED_APK"
             exit 1
           fi
 

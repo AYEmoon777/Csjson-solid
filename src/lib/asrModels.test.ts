@@ -22,7 +22,7 @@ import {
   stitchStreamingOverlap,
 } from './asrModels';
 
-test('LOCAL_ASR_MODEL_CATALOG exposes all 5 offline ASR models and valid option tables', () => {
+test('LOCAL_ASR_MODEL_CATALOG exposes all 6 offline ASR models and valid option tables', () => {
   const ids = LOCAL_ASR_MODEL_CATALOG.map((m) => m.id);
   assert.deepEqual(ids, [
     'sensevoice',
@@ -30,6 +30,7 @@ test('LOCAL_ASR_MODEL_CATALOG exposes all 5 offline ASR models and valid option 
     'streaming_sensevoice',
     'openasr',
     'tinyasr',
+    'kirinki_global',
   ]);
   assert.equal(ASR_LANGUAGE_OPTIONS.length, 6);
   assert.equal(ASR_VAD_OPTIONS.length, 3);
@@ -45,6 +46,7 @@ test('normalizers and clamps sanitize invalid inputs cleanly', () => {
   assert.equal(normalizeLocalModel('streaming_sensevoice'), 'streaming_sensevoice');
   assert.equal(normalizeLocalModel('openasr'), 'openasr');
   assert.equal(normalizeLocalModel('tinyasr'), 'tinyasr');
+  assert.equal(normalizeLocalModel('kirinki_global'), 'kirinki_global');
   assert.equal(normalizeLocalModel('sensevoice_cpp'), 'sensevoice');
   assert.equal(normalizeLocalModel(undefined), 'sensevoice');
 
@@ -118,6 +120,13 @@ test('computeSyncProfilePreview scales look-ahead lead monotonically by model & 
     openAsrQuant: 'q4_k',
     syncStrategy: 'auto',
   });
+  const kirinki = computeSyncProfilePreview({
+    model: 'kirinki_global',
+    svPrecision: 'int8',
+    tinyDecodeMode: 'accurate',
+    openAsrQuant: 'q4_k',
+    syncStrategy: 'auto',
+  });
   const openAsrFp16 = computeSyncProfilePreview({
     model: 'openasr',
     svPrecision: 'int8',
@@ -135,8 +144,10 @@ test('computeSyncProfilePreview scales look-ahead lead monotonically by model & 
 
   assert.equal(streamingInt8.streamingWindow, true);
   assert.equal(svInt8.streamingWindow, false);
+  assert.equal(kirinki.streamingWindow, false);
   assert.ok(streamingInt8.baseLeadMs < tinyFast.baseLeadMs);
-  assert.ok(tinyFast.baseLeadMs < openAsrQ4.baseLeadMs);
+  assert.ok(tinyFast.baseLeadMs < kirinki.baseLeadMs);
+  assert.ok(kirinki.baseLeadMs < openAsrQ4.baseLeadMs);
   assert.ok(openAsrQ4.baseLeadMs < svInt8.baseLeadMs);
   assert.ok(svInt8.baseLeadMs < openAsrFp16.baseLeadMs);
   assert.ok(openAsrFp16.baseLeadMs < svFp32.baseLeadMs);
@@ -267,11 +278,36 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(exportsMap.includes('Java_com_streamforge_cloudstream_OpenAsrLocalRecognizer_*;'));
   assert.ok(!exportsMap.includes('JNI_OnLoad'));
 
+  // Verify every `private static native` method in KirinkiLocalRecognizer.java has a matching C JNI symbol
+  const kirinkiC = fs.readFileSync(
+    path.join(root, 'android-assets/native/kirinki-jni/kirinki_jni.c'),
+    'utf8'
+  );
+  const kirinkiExportsMap = fs.readFileSync(
+    path.join(root, 'android-assets/native/kirinki-jni/exports.map'),
+    'utf8'
+  );
+  const kirinkiJava = fs.readFileSync(
+    path.join(root, 'android-assets/java/com/streamforge/cloudstream/KirinkiLocalRecognizer.java'),
+    'utf8'
+  );
+  const kirinkiNativeMatches = [...kirinkiJava.matchAll(/private\s+static\s+native\s+\S+\s+(\w+)\s*\(/g)];
+  assert.ok(kirinkiNativeMatches.length >= 4, 'Expected at least 4 native methods in KirinkiLocalRecognizer.java');
+  for (const m of kirinkiNativeMatches) {
+    const methodName = m[1];
+    const jniSymbol = `Java_com_streamforge_cloudstream_KirinkiLocalRecognizer_${methodName}`;
+    assert.ok(kirinkiC.includes(jniSymbol), `Missing JNI symbol ${jniSymbol} in kirinki_jni.c`);
+  }
+  assert.ok(kirinkiExportsMap.includes('Java_com_streamforge_cloudstream_KirinkiLocalRecognizer_*;'));
+  assert.ok(!kirinkiExportsMap.includes('JNI_OnLoad'));
+
   // Balanced braces across all modified Java, Kotlin & C source files
   const filesToCheck = [
     'android-assets/native/openasr-jni/openasr_jni.c',
+    'android-assets/native/kirinki-jni/kirinki_jni.c',
     'android-assets/java/com/streamforge/cloudstream/ModelDownloadHelper.java',
     'android-assets/java/com/streamforge/cloudstream/OpenAsrLocalRecognizer.java',
+    'android-assets/java/com/streamforge/cloudstream/KirinkiLocalRecognizer.java',
     'android-assets/java/com/streamforge/cloudstream/SherpaLocalRecognizer.java',
     'android-assets/java/com/streamforge/cloudstream/LiveSubtitleEngine.java',
     'android-assets/java/com/streamforge/cloudstream/FloatingPipService.java',
@@ -366,6 +402,9 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(buildApkYml.includes('libopenasr_ffi.so'));
   assert.ok(buildApkYml.includes('libc++_shared.so'));
   assert.ok(buildApkYml.includes('lib/arm64-v8a/libopenasr_jni.so'));
+  assert.ok(buildApkYml.includes('libkirinki_jni.so'));
+  assert.ok(buildApkYml.includes('kirinki-jni'));
+  assert.ok(buildApkYml.includes('lib/arm64-v8a/libkirinki_jni.so'));
   assert.ok(!buildApkYml.includes('-x c android-assets/native/openasr-jni/openasr_jni.c'));
   assert.ok(buildApkYml.includes('kotlin-gradle-plugin:1.9.22'));
   assert.ok(buildApkYml.includes('kotlin-android'));
@@ -374,6 +413,7 @@ test('Android JNI, Java recognizers, and CI workflows are structurally consisten
   assert.ok(buildApkYml.includes('androidx.compose.material3:material3'));
   assert.ok(buildApkYml.includes('.NativeAsrControlActivity'));
   assert.ok(openAsrJava.includes('getLibraryLoadError'));
+  assert.ok(kirinkiJava.includes('getLibraryLoadError'));
 
   // Validate inline node -e '...' Gradle/Manifest patch script parses cleanly as JS without unescaped single quotes
   const nodeScriptMatch = buildApkYml.match(/node -e '([\s\S]*?)'\n\s*chmod \+x android\/gradlew/);

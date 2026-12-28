@@ -3970,6 +3970,7 @@ public class NativeBrowserPlugin extends Plugin {
 
         boolean isTiny = LiveSubtitleEngine.LOCAL_MODEL_TINYASR.equals(model);
         boolean isOpenAsr = LiveSubtitleEngine.LOCAL_MODEL_OPENASR.equals(model);
+        boolean isKirinki = LiveSubtitleEngine.LOCAL_MODEL_KIRINKI_GLOBAL.equals(model);
         boolean isAnime = LiveSubtitleEngine.LOCAL_MODEL_SENSEVOICE_ANIME_JA.equals(model);
         String sherpaVariant = isAnime ? SherpaLocalRecognizer.VARIANT_ANIME_JA : SherpaLocalRecognizer.VARIANT_OFFICIAL;
 
@@ -3978,6 +3979,8 @@ public class NativeBrowserPlugin extends Plugin {
                 TinyAsrLocalRecognizer.startModelDownload(ctx);
             } else if (isOpenAsr) {
                 OpenAsrLocalRecognizer.startModelDownload(ctx, quant);
+            } else if (isKirinki) {
+                KirinkiLocalRecognizer.startModelDownload(ctx);
             } else {
                 SherpaLocalRecognizer.startModelDownload(ctx, precision, sherpaVariant, customUrl, githubRepo);
             }
@@ -3986,6 +3989,8 @@ public class NativeBrowserPlugin extends Plugin {
                 TinyAsrLocalRecognizer.cancelDownload(ctx);
             } else if (isOpenAsr) {
                 OpenAsrLocalRecognizer.cancelDownload(ctx);
+            } else if (isKirinki) {
+                KirinkiLocalRecognizer.cancelDownload(ctx);
             } else {
                 SherpaLocalRecognizer.cancelDownload(ctx);
             }
@@ -3995,6 +4000,8 @@ public class NativeBrowserPlugin extends Plugin {
             } else if (isOpenAsr) {
                 String deleteQuant = (call.hasOption("quant") || call.hasOption("precision")) ? quant : null;
                 OpenAsrLocalRecognizer.deleteModel(ctx, deleteQuant);
+            } else if (isKirinki) {
+                KirinkiLocalRecognizer.deleteModel(ctx);
             } else {
                 String deleteTarget = call.hasOption("precision") ? precision : null;
                 SherpaLocalRecognizer.deleteModel(ctx, deleteTarget, sherpaVariant);
@@ -4055,6 +4062,18 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("tinyAsrThreads", TinyAsrLocalRecognizer.getLastActiveThreads());
         ret.put("tinyAsrLastInferMs", TinyAsrLocalRecognizer.getLastInferMsStatic());
         ret.put("tinyAsrLastAvgRtf", (double) TinyAsrLocalRecognizer.getLastAvgRtfStatic());
+        // FeanorLabs Kirinki-Global 12-language C++20/NEON fields & runtime telemetry
+        ret.put("kirinkiAvailable", KirinkiLocalRecognizer.isLibraryPackaged(ctx));
+        ret.put("kirinkiDownloaded", KirinkiLocalRecognizer.isModelDownloaded(ctx));
+        ret.put("kirinkiDownloading", KirinkiLocalRecognizer.isDownloading());
+        ret.put("kirinkiProgress", KirinkiLocalRecognizer.getDownloadProgress());
+        ret.put("kirinkiStatus", KirinkiLocalRecognizer.getDownloadStatus());
+        ret.put("kirinkiSizeBytes", KirinkiLocalRecognizer.getDownloadedSizeBytes(ctx));
+        ret.put("kirinkiArch", KirinkiLocalRecognizer.getLastRuntimeArch());
+        ret.put("kirinkiThreads", KirinkiLocalRecognizer.getLastActiveThreads());
+        ret.put("kirinkiLastInferMs", KirinkiLocalRecognizer.getLastInferMsStatic());
+        ret.put("kirinkiLastAvgRtf", (double) KirinkiLocalRecognizer.getLastAvgRtfStatic());
+        ret.put("kirinkiLoadError", KirinkiLocalRecognizer.getLibraryLoadError());
         // SenseVoice runtime performance telemetry
         ret.put("activeProvider", SherpaLocalRecognizer.getLastActiveProvider());
         ret.put("activeThreads", SherpaLocalRecognizer.getLastActiveThreads());

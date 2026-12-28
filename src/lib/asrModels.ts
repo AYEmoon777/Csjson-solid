@@ -9,6 +9,7 @@
  *   reusing the bundled `sherpa-onnx` AAR with zero extra APK bloat.
  * - OpenASR executes quantized `.oasr` bundles (`Q4_K` / `Q8_0` / `FP16`) via Rust FFI.
  * - TinyASR executes ultra-compact 39MB INT4 weights via Rust FFI.
+ * - Kirinki-Global executes 12-language kbin-v1 LUT2/LUT3 weights (~133MB) via C++20/NEON JNI.
  */
 
 export type SubtitleLocalModel =
@@ -16,7 +17,8 @@ export type SubtitleLocalModel =
   | 'sensevoice_anime_ja'
   | 'streaming_sensevoice'
   | 'openasr'
-  | 'tinyasr';
+  | 'tinyasr'
+  | 'kirinki_global';
 
 export type SenseVoicePrecision = 'int8' | 'fp32';
 export type OpenAsrQuant = 'q4_k' | 'q8_0' | 'fp16';
@@ -87,6 +89,16 @@ export const LOCAL_ASR_MODEL_CATALOG: readonly LocalAsrModelSpec[] = [
     recommendedVad: 'standard',
     recommendedSync: 'low_latency',
   },
+  {
+    id: 'kirinki_global',
+    name: 'Kirinki-Global 12语版',
+    shortName: 'Kirinki',
+    badge: '12语 · 133MB',
+    runtime: 'Kirinki C++20',
+    summary: 'FeanorLabs Apache-2.0 轻量多语模型（133MB），C++20/NEON 零依赖推理，支持日/中/英/韩等12语与语气词清理。',
+    recommendedVad: 'standard',
+    recommendedSync: 'balanced',
+  },
 ] as const;
 
 export const ASR_LANGUAGE_OPTIONS: ReadonlyArray<{ id: AsrLanguage; label: string }> = [
@@ -134,6 +146,7 @@ export function normalizeLocalModel(raw: unknown): SubtitleLocalModel {
   if (raw === 'streaming_sensevoice') return 'streaming_sensevoice';
   if (raw === 'openasr') return 'openasr';
   if (raw === 'tinyasr') return 'tinyasr';
+  if (raw === 'kirinki_global') return 'kirinki_global';
   return 'sensevoice';
 }
 
@@ -307,6 +320,17 @@ export function computeSyncProfilePreview(params: {
       preDisplay = 240;
       holdAfter = 640;
     }
+  } else if (model === 'kirinki_global') {
+    minSpeech = 640;
+    softSplit = 1350;
+    maxSpeech = 2250;
+    pauseFlush = 260;
+    baseLead = 2800;
+    minLead = 2000;
+    maxLead = 5600;
+    safetyMargin = 520;
+    preDisplay = 185;
+    holdAfter = 520;
   } else if (model === 'sensevoice_anime_ja') {
     if (isFp32) {
       minSpeech = 1050;

@@ -565,6 +565,17 @@ export const PlaybackPreviewPlayer = forwardRef<
     tinyAsrThreads: 0,
     tinyAsrLastInferMs: 0,
     tinyAsrLastAvgRtf: 0,
+    kirinkiAvailable: false,
+    kirinkiLoadError: '',
+    kirinkiDownloaded: false,
+    kirinkiDownloading: false,
+    kirinkiProgress: 0,
+    kirinkiStatus: '',
+    kirinkiSizeBytes: 0,
+    kirinkiArch: '',
+    kirinkiThreads: 0,
+    kirinkiLastInferMs: 0,
+    kirinkiLastAvgRtf: 0,
     activeProvider: '',
     activeThreads: 0,
     lastInferMs: 0,
@@ -3786,6 +3797,17 @@ export const PlaybackPreviewPlayer = forwardRef<
         tinyAsrThreads: info.tinyAsrThreads || 0,
         tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
         tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
+        kirinkiAvailable: info.kirinkiAvailable,
+        kirinkiLoadError: info.kirinkiLoadError || '',
+        kirinkiDownloaded: info.kirinkiDownloaded,
+        kirinkiDownloading: info.kirinkiDownloading,
+        kirinkiProgress: info.kirinkiProgress,
+        kirinkiStatus: info.kirinkiStatus,
+        kirinkiSizeBytes: info.kirinkiSizeBytes,
+        kirinkiArch: info.kirinkiArch || '',
+        kirinkiThreads: info.kirinkiThreads || 0,
+        kirinkiLastInferMs: info.kirinkiLastInferMs || 0,
+        kirinkiLastAvgRtf: info.kirinkiLastAvgRtf || 0,
         activeProvider: info.activeProvider || '',
         activeThreads: info.activeThreads || 0,
         lastInferMs: info.lastInferMs || 0,
@@ -3800,7 +3822,8 @@ export const PlaybackPreviewPlayer = forwardRef<
     const anyDownloading =
       subtitleModelState.downloading ||
       subtitleModelState.openAsrDownloading ||
-      subtitleModelState.tinyAsrDownloading;
+      subtitleModelState.tinyAsrDownloading ||
+      subtitleModelState.kirinkiDownloading;
     const poll = anyDownloading
       ? window.setInterval(() => {
           void syncModelStatus();
@@ -3817,6 +3840,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     subtitleModelState.downloading,
     subtitleModelState.openAsrDownloading,
     subtitleModelState.tinyAsrDownloading,
+    subtitleModelState.kirinkiDownloading,
   ]);
 
   // Push subtitle configuration (mode, font size, engine, local model & precision, peripheral params, sync & karaoke) to native ExoPlayer engine
@@ -4342,6 +4366,17 @@ export const PlaybackPreviewPlayer = forwardRef<
         tinyAsrThreads: info.tinyAsrThreads || 0,
         tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
         tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
+        kirinkiAvailable: info.kirinkiAvailable,
+        kirinkiLoadError: info.kirinkiLoadError || '',
+        kirinkiDownloaded: info.kirinkiDownloaded,
+        kirinkiDownloading: info.kirinkiDownloading,
+        kirinkiProgress: info.kirinkiProgress,
+        kirinkiStatus: info.kirinkiStatus,
+        kirinkiSizeBytes: info.kirinkiSizeBytes,
+        kirinkiArch: info.kirinkiArch || '',
+        kirinkiThreads: info.kirinkiThreads || 0,
+        kirinkiLastInferMs: info.kirinkiLastInferMs || 0,
+        kirinkiLastAvgRtf: info.kirinkiLastAvgRtf || 0,
         activeProvider: info.activeProvider || '',
         activeThreads: info.activeThreads || 0,
         lastInferMs: info.lastInferMs || 0,
@@ -4661,11 +4696,13 @@ export const PlaybackPreviewPlayer = forwardRef<
       const targetKey =
         targetModel === 'tinyasr'
           ? 'tinyasr'
-          : targetModel === 'openasr'
-            ? `openasr-${targetQuant}`
-            : targetModel === 'sensevoice_anime_ja'
-              ? `anime-${targetPrecision}`
-              : `sv-${targetPrecision}`;
+          : targetModel === 'kirinki_global'
+            ? 'kirinki_global'
+            : targetModel === 'openasr'
+              ? `openasr-${targetQuant}`
+              : targetModel === 'sensevoice_anime_ja'
+                ? `anime-${targetPrecision}`
+                : `sv-${targetPrecision}`;
       if (confirmDeleteTarget !== targetKey) {
         setConfirmDeleteTarget(targetKey);
         window.setTimeout(() => {
@@ -4775,6 +4812,17 @@ export const PlaybackPreviewPlayer = forwardRef<
       tinyAsrThreads: info.tinyAsrThreads || 0,
       tinyAsrLastInferMs: info.tinyAsrLastInferMs || 0,
       tinyAsrLastAvgRtf: info.tinyAsrLastAvgRtf || 0,
+      kirinkiAvailable: info.kirinkiAvailable,
+      kirinkiLoadError: info.kirinkiLoadError || '',
+      kirinkiDownloaded: info.kirinkiDownloaded,
+      kirinkiDownloading: info.kirinkiDownloading,
+      kirinkiProgress: info.kirinkiProgress,
+      kirinkiStatus: info.kirinkiStatus,
+      kirinkiSizeBytes: info.kirinkiSizeBytes,
+      kirinkiArch: info.kirinkiArch || '',
+      kirinkiThreads: info.kirinkiThreads || 0,
+      kirinkiLastInferMs: info.kirinkiLastInferMs || 0,
+      kirinkiLastAvgRtf: info.kirinkiLastAvgRtf || 0,
       activeProvider: info.activeProvider || '',
       activeThreads: info.activeThreads || 0,
       lastInferMs: info.lastInferMs || 0,
@@ -8065,15 +8113,19 @@ export const PlaybackPreviewPlayer = forwardRef<
             subtitleModelState.animeInt8Downloaded || subtitleModelState.animeFp32Downloaded;
           const anyOpenAsrReady =
             subtitleModelState.openAsrAvailable && subtitleModelState.openAsrDownloaded;
+          const anyKirinkiReady =
+            subtitleModelState.kirinkiAvailable && subtitleModelState.kirinkiDownloaded;
           const anyNativeLocalReady =
             subtitleModelState.downloaded ||
             anyAnimeReady ||
             anyOpenAsrReady ||
+            anyKirinkiReady ||
             (subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded);
           const anyModelDownloading =
             subtitleModelState.downloading ||
             subtitleModelState.openAsrDownloading ||
-            subtitleModelState.tinyAsrDownloading;
+            subtitleModelState.tinyAsrDownloading ||
+            subtitleModelState.kirinkiDownloading;
           const plan = resolveAutoSubtitlePlan({
             isNative: isNativeSubtitle,
             androidSdk: nativeAndroidSdk,
@@ -8142,6 +8194,10 @@ export const PlaybackPreviewPlayer = forwardRef<
             subtitleModelState.tinyAsrSizeBytes > 0
               ? Math.round(subtitleModelState.tinyAsrSizeBytes / (1024 * 1024))
               : 39;
+          const kirinkiMb =
+            subtitleModelState.kirinkiSizeBytes > 0
+              ? Math.round(subtitleModelState.kirinkiSizeBytes / (1024 * 1024))
+              : 133;
           const activeSvDownloaded =
             senseVoicePrecision === 'fp32'
               ? subtitleModelState.fp32Downloaded
@@ -8712,6 +8768,29 @@ export const PlaybackPreviewPlayer = forwardRef<
                       </div>
                     </div>
                   )}
+                  {subtitleModelState.kirinkiDownloading && (
+                    <div className="rounded-lg bg-slate-950/85 border border-cyan-500/25 px-2.5 py-1.5 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                        <span className="text-cyan-200 truncate tabular-nums">
+                          {subtitleModelState.kirinkiStatus ||
+                            `下载 Kirinki-Global ${subtitleModelState.kirinkiProgress}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleSubtitleModelAction('cancel', 'kirinki_global')}
+                          className="rounded px-1.5 py-0.5 bg-white/5 hover:bg-rose-500/20 text-slate-300 hover:text-rose-200 transition-colors shrink-0"
+                        >
+                          取消
+                        </button>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-300"
+                          style={{ width: `${Math.max(4, subtitleModelState.kirinkiProgress)}%` }}
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -8764,12 +8843,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                       本地离线模型与量化精度
                     </span>
                     <span className="text-[9px] text-slate-400">
-                      ONNX 主引擎 · 5 模型按需下载
+                      {LOCAL_ASR_MODEL_CATALOG.length} 模型按需下载
                     </span>
                   </div>
 
-                  {/* 5-Engine Compact Tab Strip */}
-                  <div className="grid grid-cols-5 gap-1">
+                  {/* 6-Engine Compact Tab Grid (3x2 on mobile for clean readability) */}
+                  <div className="grid grid-cols-3 gap-1">
                     {LOCAL_ASR_MODEL_CATALOG.map((m) => {
                       const selected = subtitleLocalModel === m.id;
                       const ready =
@@ -8779,7 +8858,9 @@ export const PlaybackPreviewPlayer = forwardRef<
                             ? anyAnimeReady
                             : m.id === 'openasr'
                               ? anyOpenAsrReady
-                              : subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded;
+                              : m.id === 'kirinki_global'
+                                ? anyKirinkiReady
+                                : subtitleModelState.tinyAsrAvailable && subtitleModelState.tinyAsrDownloaded;
                       return (
                         <button
                           key={m.id}
@@ -9216,6 +9297,78 @@ export const PlaybackPreviewPlayer = forwardRef<
                               >
                                 <Download className="h-2.5 w-2.5" />
                                 <span>下载 INT4</span>
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </>
+                    )}
+
+                    {/* Kirinki-Global 12-language C++20/NEON */}
+                    {subtitleLocalModel === 'kirinki_global' && (
+                      <>
+                        <div className="rounded bg-slate-950/60 border border-white/10 px-2 py-1.5 space-y-0.5 text-[8.5px]">
+                          <div className="text-slate-300 leading-snug">
+                            {subtitleModelState.kirinkiAvailable
+                              ? '已内置 Kirinki arm64 原生 C++20/NEON 推理库（约 133MB 权重），支持 12 语自动识别与口语语气词单通道清理'
+                              : '旧版 APK 未内置 Kirinki 原生库（仅支持 arm64-v8a），重打包新版 APK 后即可离线直连推理'}
+                          </div>
+                          {!subtitleModelState.kirinkiAvailable &&
+                            Boolean(subtitleModelState.kirinkiLoadError) && (
+                              <div className="text-[8px] font-mono text-amber-300/90 break-all">
+                                诊断: {subtitleModelState.kirinkiLoadError}
+                              </div>
+                            )}
+                          {!subtitleModelState.kirinkiDownloading &&
+                            /(失败|HTTP|异常|取消)/.test(subtitleModelState.kirinkiStatus || '') && (
+                              <div className="text-[8px] text-rose-300 break-all">
+                                {subtitleModelState.kirinkiStatus}
+                              </div>
+                            )}
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
+                          <span className="text-slate-400 truncate tabular-nums">
+                            {subtitleModelState.kirinkiDownloaded
+                              ? `${subtitleModelState.kirinkiAvailable ? '已就绪' : '已缓存'} · ${kirinkiMb}MB${
+                                  subtitleModelState.kirinkiArch &&
+                                  subtitleModelState.kirinkiThreads > 0
+                                    ? ` · ${subtitleModelState.kirinkiArch}×${subtitleModelState.kirinkiThreads}`
+                                    : ''
+                                }${
+                                  subtitleModelState.kirinkiLastInferMs > 0
+                                    ? ` · ${subtitleModelState.kirinkiLastInferMs}ms`
+                                    : ''
+                                }`
+                              : '未下载'}
+                          </span>
+                          {subtitleModelState.kirinkiDownloaded ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleSubtitleModelAction('delete', 'kirinki_global')
+                              }
+                              className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors shrink-0 ${
+                                confirmDeleteTarget === 'kirinki_global'
+                                  ? 'bg-rose-500/25 text-rose-200 ring-1 ring-rose-400/40'
+                                  : 'text-slate-400 hover:text-rose-200 hover:bg-white/5'
+                              }`}
+                            >
+                              <Trash2 className="h-2.5 w-2.5" />
+                              <span>
+                                {confirmDeleteTarget === 'kirinki_global' ? '确认删' : '清理'}
+                              </span>
+                            </button>
+                          ) : (
+                            !subtitleModelState.kirinkiDownloading && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleSubtitleModelAction('download', 'kirinki_global')
+                                }
+                                className="inline-flex items-center gap-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/35 px-1.5 py-0.5 text-cyan-200 transition-colors shrink-0"
+                              >
+                                <Download className="h-2.5 w-2.5" />
+                                <span>下载 133MB</span>
                               </button>
                             )
                           )}

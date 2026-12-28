@@ -89,6 +89,7 @@ public class LiveSubtitleEngine {
     public static final String LOCAL_MODEL_STREAMING_SENSEVOICE = "streaming_sensevoice";
     public static final String LOCAL_MODEL_OPENASR = "openasr";
     public static final String LOCAL_MODEL_TINYASR = "tinyasr";
+    public static final String LOCAL_MODEL_KIRINKI_GLOBAL = "kirinki_global";
 
     public static final String SYNC_STRATEGY_AUTO = "auto";
     public static final String SYNC_STRATEGY_LOW_LATENCY = "low_latency";
@@ -304,6 +305,7 @@ public class LiveSubtitleEngine {
     private final SherpaLocalRecognizer sherpaRecognizer = new SherpaLocalRecognizer();
     private final TinyAsrLocalRecognizer tinyAsrRecognizer = new TinyAsrLocalRecognizer();
     private final OpenAsrLocalRecognizer openAsrRecognizer = new OpenAsrLocalRecognizer();
+    private final KirinkiLocalRecognizer kirinkiRecognizer = new KirinkiLocalRecognizer();
     private final long[] freeTierCooldownUntilMs = new long[]{0L, 0L, 0L};
 
     private final Map<String, String> translationCache = Collections.synchronizedMap(
@@ -469,12 +471,47 @@ public class LiveSubtitleEngine {
         }
     };
 
+    private final KirinkiLocalRecognizer.DownloadListener kirinkiDownloadListener = new KirinkiLocalRecognizer.DownloadListener() {
+        @Override
+        public void onDownloadStateChanged(
+                final boolean downloading,
+                final int progress,
+                final boolean downloaded,
+                final String statusMessage
+        ) {
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (released || !enabled) return;
+                    if (!LOCAL_MODEL_KIRINKI_GLOBAL.equals(localModel)) return;
+                    if (downloading) {
+                        if (ENGINE_SHERPA_LOCAL.equals(activeEngineId) || ENGINE_NONE.equals(activeEngineId)) {
+                            currentStatus = (statusMessage != null && !statusMessage.isEmpty())
+                                    ? statusMessage
+                                    : ("下载 Kirinki-Global 模型 " + progress + "%");
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                        }
+                    } else if (downloaded) {
+                        if (PREF_LOCAL.equals(enginePreference) || PREF_AUTO.equals(enginePreference)) {
+                            startRecognitionSession();
+                        }
+                    } else if (statusMessage != null && !statusMessage.isEmpty()
+                            && (ENGINE_SHERPA_LOCAL.equals(activeEngineId) || ENGINE_NONE.equals(activeEngineId))) {
+                        currentStatus = statusMessage;
+                        dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
+                    }
+                }
+            });
+        }
+    };
+
     public LiveSubtitleEngine(Context context, Listener listener) {
         this.appContext = context.getApplicationContext();
         this.listener = listener;
         SherpaLocalRecognizer.addDownloadListener(modelDownloadListener);
         TinyAsrLocalRecognizer.addDownloadListener(tinyModelDownloadListener);
         OpenAsrLocalRecognizer.addDownloadListener(openAsrDownloadListener);
+        KirinkiLocalRecognizer.addDownloadListener(kirinkiDownloadListener);
     }
 
     public TapAudioProcessor getAudioProcessor() {
@@ -602,6 +639,7 @@ public class LiveSubtitleEngine {
         if (LOCAL_MODEL_SENSEVOICE_ANIME.equalsIgnoreCase(raw)) return LOCAL_MODEL_SENSEVOICE_ANIME;
         if (LOCAL_MODEL_STREAMING_SENSEVOICE.equalsIgnoreCase(raw)) return LOCAL_MODEL_STREAMING_SENSEVOICE;
         if (LOCAL_MODEL_OPENASR.equalsIgnoreCase(raw)) return LOCAL_MODEL_OPENASR;
+        if (LOCAL_MODEL_KIRINKI_GLOBAL.equalsIgnoreCase(raw)) return LOCAL_MODEL_KIRINKI_GLOBAL;
         return LOCAL_MODEL_SENSEVOICE;
     }
 
@@ -741,6 +779,8 @@ public class LiveSubtitleEngine {
 
                 tinyAsrRecognizer.setDecodeMode(nextTinyDecodeMode);
                 openAsrRecognizer.setDecodeParams(nextLang, nextThreads);
+                kirinkiRecognizer.setLanguage(nextLang);
+                kirinkiRecognizer.setCleanMode(!nextAsrUseItn);
 
                 if (syncOrVadChanged || requiresReload) {
                     SyncProfile profile = getActiveSyncProfile();
@@ -850,6 +890,7 @@ public class LiveSubtitleEngine {
         SherpaLocalRecognizer.removeDownloadListener(modelDownloadListener);
         TinyAsrLocalRecognizer.removeDownloadListener(tinyModelDownloadListener);
         OpenAsrLocalRecognizer.removeDownloadListener(openAsrDownloadListener);
+        KirinkiLocalRecognizer.removeDownloadListener(kirinkiDownloadListener);
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
@@ -859,6 +900,7 @@ public class LiveSubtitleEngine {
         sherpaRecognizer.release();
         tinyAsrRecognizer.release();
         openAsrRecognizer.release();
+        kirinkiRecognizer.release();
         ExecutorService exec = translateExecutor;
         translateExecutor = null;
         if (exec != null) {
@@ -988,6 +1030,10 @@ public class LiveSubtitleEngine {
                 baseLead = 3200; minLead = 2500; maxLead = 6800; margin = 620;
                 preDisp = 190; holdAfter = 560;
             }
+        } else if (LOCAL_MODEL_KIRINKI_GLOBAL.equals(model)) {
+            minMs = 720; softMs = 1300; maxMs = 2250; pauseMs = 270;
+            baseLead = 2800; minLead = 2100; maxLead = 5800; margin = 540;
+            preDisp = 180; holdAfter = 520;
         } else {
             // SenseVoice Official & Anime-JA (Sherpa-ONNX)
             boolean isFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(svPrec);
@@ -1103,12 +1149,18 @@ public class LiveSubtitleEngine {
         boolean openAsrReady = LOCAL_MODEL_OPENASR.equals(localModel)
                 && OpenAsrLocalRecognizer.isAnyModelDownloaded(appContext)
                 && OpenAsrLocalRecognizer.isLibraryAvailable();
+        boolean kirinkiReady = LOCAL_MODEL_KIRINKI_GLOBAL.equals(localModel)
+                && KirinkiLocalRecognizer.isModelDownloaded(appContext)
+                && KirinkiLocalRecognizer.isLibraryAvailable();
 
         if (LOCAL_MODEL_TINYASR.equals(localModel)) {
             return tinyReady || sherpaOfficialReady;
         }
         if (LOCAL_MODEL_OPENASR.equals(localModel)) {
             return openAsrReady || sherpaOfficialReady;
+        }
+        if (LOCAL_MODEL_KIRINKI_GLOBAL.equals(localModel)) {
+            return kirinkiReady || sherpaOfficialReady;
         }
         if (LOCAL_MODEL_SENSEVOICE_ANIME.equals(localModel)) {
             return sherpaAnimeReady || sherpaOfficialReady;
@@ -1182,6 +1234,7 @@ public class LiveSubtitleEngine {
 
         final boolean wantsTiny = LOCAL_MODEL_TINYASR.equals(selectedModel);
         final boolean wantsOpenAsr = LOCAL_MODEL_OPENASR.equals(selectedModel);
+        final boolean wantsKirinki = LOCAL_MODEL_KIRINKI_GLOBAL.equals(selectedModel);
         final boolean wantsAnime = LOCAL_MODEL_SENSEVOICE_ANIME.equals(selectedModel);
         final boolean wantsStreaming = LOCAL_MODEL_STREAMING_SENSEVOICE.equals(selectedModel);
 
@@ -1193,6 +1246,10 @@ public class LiveSubtitleEngine {
         final boolean openAsrLibReady = (wantsOpenAsr && openAsrModelReady)
                 ? OpenAsrLocalRecognizer.isLibraryAvailable()
                 : OpenAsrLocalRecognizer.isLibraryPackaged(appContext);
+        final boolean kirinkiModelReady = KirinkiLocalRecognizer.isModelDownloaded(appContext);
+        final boolean kirinkiLibReady = (wantsKirinki && kirinkiModelReady)
+                ? KirinkiLocalRecognizer.isLibraryAvailable()
+                : KirinkiLocalRecognizer.isLibraryPackaged(appContext);
         final boolean sherpaOfficialDownloaded = SherpaLocalRecognizer.isModelDownloaded(appContext);
         final boolean sherpaAnimeDownloaded = SherpaLocalRecognizer.isAnyVariantModelDownloaded(appContext, SherpaLocalRecognizer.VARIANT_ANIME_JA);
         final boolean sherpaLibReady = SherpaLocalRecognizer.isLibraryAvailable();
@@ -1202,6 +1259,7 @@ public class LiveSubtitleEngine {
 
         final boolean useTiny = wantsTiny && tinyLibReady && tinyModelReady;
         final boolean useOpenAsr = wantsOpenAsr && openAsrLibReady && openAsrModelReady;
+        final boolean useKirinki = wantsKirinki && kirinkiLibReady && kirinkiModelReady;
 
         if (wantsTiny && !useTiny && !sherpaAnyReady) {
             currentEngineLabel = "TinyASR INT4 · " + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode);
@@ -1234,7 +1292,22 @@ public class LiveSubtitleEngine {
             return;
         }
 
-        if (!useTiny && !useOpenAsr) {
+        if (wantsKirinki && !useKirinki && !sherpaAnyReady) {
+            currentEngineLabel = "Kirinki-Global";
+            if (!kirinkiLibReady) {
+                currentStatus = "当前安装包未内置 Kirinki 原生库 (仅支持 arm64-v8a)，可切换 SenseVoice 或云端";
+            } else if (KirinkiLocalRecognizer.isDownloading()) {
+                int pct = KirinkiLocalRecognizer.getDownloadProgress();
+                String dlMsg = KirinkiLocalRecognizer.getDownloadStatus();
+                currentStatus = !dlMsg.isEmpty() ? dlMsg : ("下载 Kirinki-Global 模型中 " + pct + "%");
+            } else {
+                currentStatus = "尚未下载 Kirinki-Global 12语模型 (~133MB)，请点击下方「下载」";
+            }
+            dispatchUpdate("", "", true, currentStatus, currentEngineLabel);
+            return;
+        }
+
+        if (!useTiny && !useOpenAsr && !useKirinki) {
             if (!sherpaLibReady) {
                 currentEngineLabel = "本地原版 SenseVoice";
                 currentStatus = "当前安装包未内置 Sherpa-ONNX 离线库，请更新 APK 或切换「云端」引擎";
@@ -1268,6 +1341,7 @@ public class LiveSubtitleEngine {
 
         final boolean fellBackFromTiny = wantsTiny && !useTiny;
         final boolean fellBackFromOpenAsr = wantsOpenAsr && !useOpenAsr;
+        final boolean fellBackFromKirinki = wantsKirinki && !useKirinki;
         final String sherpaVariant;
         if (wantsAnime) {
             sherpaVariant = sherpaAnimeReady ? SherpaLocalRecognizer.VARIANT_ANIME_JA : SherpaLocalRecognizer.VARIANT_OFFICIAL;
@@ -1282,6 +1356,8 @@ public class LiveSubtitleEngine {
             currentEngineLabel = "TinyASR INT4 · " + TinyAsrLocalRecognizer.getDecodeModeLabel(requestedDecodeMode);
         } else if (useOpenAsr) {
             currentEngineLabel = "OpenASR " + OpenAsrLocalRecognizer.getQuantLabel(requestedOpenAsrQuant);
+        } else if (useKirinki) {
+            currentEngineLabel = "Kirinki-Global";
         } else {
             boolean willUseFp32 = SherpaLocalRecognizer.isModelDownloaded(appContext, requestedPrecision, sherpaVariant)
                     ? SherpaLocalRecognizer.PRECISION_FP32.equals(requestedPrecision)
@@ -1307,6 +1383,8 @@ public class LiveSubtitleEngine {
             currentStatus = tinyAsrRecognizer.isInitialized() ? "TinyASR 离线监听中..." : "正在加载 TinyASR 日语模型...";
         } else if (useOpenAsr) {
             currentStatus = openAsrRecognizer.isInitialized() ? "OpenASR 离线监听中..." : "正在加载 OpenASR 模型包...";
+        } else if (useKirinki) {
+            currentStatus = kirinkiRecognizer.isInitialized() ? "Kirinki-Global 离线监听中..." : "正在加载 Kirinki-Global 模型...";
         } else if (fellBackFromTiny) {
             currentStatus = !tinyLibReady
                     ? "未打包 TinyASR 原生库，已自动切换 SenseVoice..."
@@ -1315,6 +1393,10 @@ public class LiveSubtitleEngine {
             currentStatus = !openAsrLibReady
                     ? "当前设备未内置 OpenASR 原生库，已自动切换 SenseVoice..."
                     : "未下载 OpenASR 模型包，已自动切换 SenseVoice...";
+        } else if (fellBackFromKirinki) {
+            currentStatus = !kirinkiLibReady
+                    ? "当前设备未内置 Kirinki 原生库，已自动切换 SenseVoice..."
+                    : "未下载 Kirinki-Global 模型包，已自动切换 SenseVoice...";
         } else if (fellBackFromAnime) {
             currentStatus = "Anime-JA 尚未下载，已自动启用原版 SenseVoice + 抗BGM 策略...";
         } else {
@@ -1375,6 +1457,25 @@ public class LiveSubtitleEngine {
                             currentStatus = "OpenASR 离线监听中（" + qLabel + hwTag + "）";
                             dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
                         }
+                    } else if (useKirinki) {
+                        heavyLocalMode = false;
+                        kirinkiRecognizer.setCleanMode(!reqItn);
+                        if (!kirinkiRecognizer.initIfReady(appContext, reqLang, reqThreads)) {
+                            if (gen == sessionGeneration && enabled && !released) {
+                                String err = kirinkiRecognizer.getLastInitError();
+                                currentStatus = "Kirinki-Global 加载失败：" + (err.isEmpty() ? "未知错误" : err);
+                                dispatchUpdate(lastJaText, lastZhText, true, currentStatus, currentEngineLabel);
+                            }
+                            return;
+                        }
+                        currentEngineLabel = "Kirinki-Global";
+                        if (gen == sessionGeneration && enabled && !released) {
+                            String arch = kirinkiRecognizer.getActiveArch();
+                            int th = kirinkiRecognizer.getActiveThreads();
+                            String hwTag = (!arch.isEmpty() && th > 0) ? (" · " + arch + "×" + th) : "";
+                            currentStatus = "Kirinki-Global 离线监听中（12语" + hwTag + "）";
+                            dispatchUpdate(lastJaText, lastZhText, false, currentStatus, currentEngineLabel);
+                        }
                     } else {
                         boolean requestedFp32 = SherpaLocalRecognizer.PRECISION_FP32.equals(requestedPrecision)
                                 && SherpaLocalRecognizer.isModelDownloaded(appContext, SherpaLocalRecognizer.PRECISION_FP32, sherpaVariant);
@@ -1407,6 +1508,8 @@ public class LiveSubtitleEngine {
                                 currentStatus = "TinyASR 未启用，正使用 SenseVoice " + precTag + " · " + provTag;
                             } else if (fellBackFromOpenAsr) {
                                 currentStatus = "OpenASR 未启用，正使用 SenseVoice " + precTag + " · " + provTag;
+                            } else if (fellBackFromKirinki) {
+                                currentStatus = "Kirinki 未启用，正使用 SenseVoice " + precTag + " · " + provTag;
                             } else if (fellBackFromAnime) {
                                 currentStatus = "Anime-JA 未下载，已启用原版 " + precTag + " + 抗BGM (" + provTag + ")";
                             } else if (lowRamWarn) {
@@ -1443,6 +1546,10 @@ public class LiveSubtitleEngine {
                             ja = openAsrRecognizer.transcribe16kPcm16(chunk.pcm, reqItn);
                             liveRtf = openAsrRecognizer.getAvgRtf();
                             heavyLocalMode = OpenAsrLocalRecognizer.QUANT_FP16.equals(openAsrRecognizer.getInitializedQuant()) || liveRtf > 0.58f;
+                        } else if (useKirinki) {
+                            ja = kirinkiRecognizer.transcribe16kPcm16(chunk.pcm, reqLang);
+                            liveRtf = kirinkiRecognizer.getAvgRtf();
+                            heavyLocalMode = liveRtf > 0.58f;
                         } else {
                             ja = sherpaRecognizer.transcribe16kPcm16(chunk.pcm);
                             liveRtf = sherpaRecognizer.getAvgRtf();
@@ -1459,7 +1566,7 @@ public class LiveSubtitleEngine {
                             continue;
                         }
                         if (ja != null && !ja.isEmpty()) {
-                            if (wantsStreaming && !useTiny && !useOpenAsr) {
+                            if (wantsStreaming && !useTiny && !useOpenAsr && !useKirinki) {
                                 String stitched = stitchStreamingOverlap(lastStreamingCommittedText, ja);
                                 if (stitched.isEmpty()) {
                                     continue;
@@ -1480,7 +1587,7 @@ public class LiveSubtitleEngine {
                     }
                 }
             }
-        }, useTiny ? "sf-subtitle-tinyasr-worker" : (useOpenAsr ? "sf-subtitle-openasr-worker" : "sf-subtitle-sherpa-worker"));
+        }, useTiny ? "sf-subtitle-tinyasr-worker" : (useOpenAsr ? "sf-subtitle-openasr-worker" : (useKirinki ? "sf-subtitle-kirinki-worker" : "sf-subtitle-sherpa-worker")));
         worker.setDaemon(true);
         worker.setPriority(Thread.NORM_PRIORITY);
         chunkWorkerThread = worker;
@@ -2731,6 +2838,7 @@ public class LiveSubtitleEngine {
     private static volatile SherpaLocalRecognizer sStaticSherpa = null;
     private static volatile TinyAsrLocalRecognizer sStaticTinyAsr = null;
     private static volatile OpenAsrLocalRecognizer sStaticOpenAsr = null;
+    private static volatile KirinkiLocalRecognizer sStaticKirinki = null;
     private static final Object sStaticSherpaLock = new Object();
 
     /**
@@ -2837,6 +2945,10 @@ public class LiveSubtitleEngine {
                     && LOCAL_MODEL_OPENASR.equals(targetLocalModel)
                     && OpenAsrLocalRecognizer.isAnyModelDownloaded(context)
                     && OpenAsrLocalRecognizer.isLibraryAvailable();
+            boolean kirinkiReady = context != null
+                    && LOCAL_MODEL_KIRINKI_GLOBAL.equals(targetLocalModel)
+                    && KirinkiLocalRecognizer.isModelDownloaded(context)
+                    && KirinkiLocalRecognizer.isLibraryAvailable();
             boolean sherpaOfficialDownloaded = context != null
                     && (SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_INT8, SherpaLocalRecognizer.VARIANT_OFFICIAL)
                     || SherpaLocalRecognizer.isModelDownloaded(context, SherpaLocalRecognizer.PRECISION_FP32, SherpaLocalRecognizer.VARIANT_OFFICIAL));
@@ -2849,6 +2961,7 @@ public class LiveSubtitleEngine {
             boolean sherpaReady = sherpaOfficialReady || sherpaAnimeReady;
             boolean anyLocalReady = (LOCAL_MODEL_TINYASR.equals(targetLocalModel) && tinyReady)
                     || (LOCAL_MODEL_OPENASR.equals(targetLocalModel) && openAsrReady)
+                    || (LOCAL_MODEL_KIRINKI_GLOBAL.equals(targetLocalModel) && kirinkiReady)
                     || sherpaReady;
 
             boolean preferLocal = PREF_LOCAL.equals(pref)
@@ -2899,6 +3012,31 @@ public class LiveSubtitleEngine {
                     }
                 } catch (Exception ignored) {
                     // Fall through to Sherpa or cloud if OpenASR fails
+                }
+            }
+
+            if (preferLocal && LOCAL_MODEL_KIRINKI_GLOBAL.equals(targetLocalModel) && kirinkiReady) {
+                try {
+                    KirinkiLocalRecognizer kirinki;
+                    synchronized (sStaticSherpaLock) {
+                        if (sStaticKirinki == null) {
+                            sStaticKirinki = new KirinkiLocalRecognizer();
+                        }
+                        kirinki = sStaticKirinki;
+                        kirinki.setCleanMode(!asrUseItnFlag);
+                        kirinki.initIfReady(context, lang, threads);
+                    }
+                    if (kirinki.isInitialized()) {
+                        String rawJa = kirinki.transcribe16kPcm16(pcm16Le, lang);
+                        String cleanJa = asrUseItnFlag ? SherpaLocalRecognizer.cleanKeepPunctuation(rawJa) : cleanCloudAsrJapanese(rawJa);
+                        String zh = cleanJa.isEmpty() ? "" : translateJaToZh(cleanJa);
+                        out.put("ja", cleanJa);
+                        out.put("zh", zh);
+                        out.put("engine", "Kirinki-Global");
+                        return out;
+                    }
+                } catch (Exception ignored) {
+                    // Fall through to Sherpa or cloud if Kirinki fails
                 }
             }
 

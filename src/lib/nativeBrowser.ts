@@ -367,6 +367,17 @@ interface NativeBrowserPluginInterface {
     tinyAsrThreads?: number;
     tinyAsrLastInferMs?: number;
     tinyAsrLastAvgRtf?: number;
+    kirinkiAvailable?: boolean;
+    kirinkiLoadError?: string;
+    kirinkiDownloaded?: boolean;
+    kirinkiDownloading?: boolean;
+    kirinkiProgress?: number;
+    kirinkiStatus?: string;
+    kirinkiSizeBytes?: number;
+    kirinkiArch?: string;
+    kirinkiThreads?: number;
+    kirinkiLastInferMs?: number;
+    kirinkiLastAvgRtf?: number;
     activeProvider?: string;
     activeThreads?: number;
     lastInferMs?: number;
@@ -1751,6 +1762,17 @@ export interface NativeSubtitleModelState {
   tinyAsrThreads?: number;
   tinyAsrLastInferMs?: number;
   tinyAsrLastAvgRtf?: number;
+  kirinkiAvailable: boolean;
+  kirinkiLoadError?: string;
+  kirinkiDownloaded: boolean;
+  kirinkiDownloading: boolean;
+  kirinkiProgress: number;
+  kirinkiStatus: string;
+  kirinkiSizeBytes: number;
+  kirinkiArch?: string;
+  kirinkiThreads?: number;
+  kirinkiLastInferMs?: number;
+  kirinkiLastAvgRtf?: number;
   activeProvider?: string;
   activeThreads?: number;
   lastInferMs?: number;
@@ -2144,6 +2166,39 @@ export async function manageNativeSubtitleModel(
       Number.isFinite(res.tinyAsrLastAvgRtf) &&
       res.tinyAsrLastAvgRtf > 0
         ? { tinyAsrLastAvgRtf: res.tinyAsrLastAvgRtf }
+        : {}),
+      kirinkiAvailable: Boolean(res.kirinkiAvailable),
+      ...(typeof res.kirinkiLoadError === 'string' && res.kirinkiLoadError
+        ? { kirinkiLoadError: res.kirinkiLoadError }
+        : {}),
+      kirinkiDownloaded: Boolean(res.kirinkiDownloaded),
+      kirinkiDownloading: Boolean(res.kirinkiDownloading),
+      kirinkiProgress:
+        typeof res.kirinkiProgress === 'number' && Number.isFinite(res.kirinkiProgress)
+          ? Math.max(0, Math.min(100, Math.round(res.kirinkiProgress)))
+          : 0,
+      kirinkiStatus: typeof res.kirinkiStatus === 'string' ? res.kirinkiStatus : '',
+      kirinkiSizeBytes:
+        typeof res.kirinkiSizeBytes === 'number' && Number.isFinite(res.kirinkiSizeBytes)
+          ? Math.max(0, Math.round(res.kirinkiSizeBytes))
+          : 0,
+      ...(typeof res.kirinkiArch === 'string' && res.kirinkiArch
+        ? { kirinkiArch: res.kirinkiArch }
+        : {}),
+      ...(typeof res.kirinkiThreads === 'number' &&
+      Number.isFinite(res.kirinkiThreads) &&
+      res.kirinkiThreads > 0
+        ? { kirinkiThreads: Math.round(res.kirinkiThreads) }
+        : {}),
+      ...(typeof res.kirinkiLastInferMs === 'number' &&
+      Number.isFinite(res.kirinkiLastInferMs) &&
+      res.kirinkiLastInferMs > 0
+        ? { kirinkiLastInferMs: Math.round(res.kirinkiLastInferMs) }
+        : {}),
+      ...(typeof res.kirinkiLastAvgRtf === 'number' &&
+      Number.isFinite(res.kirinkiLastAvgRtf) &&
+      res.kirinkiLastAvgRtf > 0
+        ? { kirinkiLastAvgRtf: res.kirinkiLastAvgRtf }
         : {}),
       ...(typeof res.activeProvider === 'string' && res.activeProvider
         ? { activeProvider: res.activeProvider }

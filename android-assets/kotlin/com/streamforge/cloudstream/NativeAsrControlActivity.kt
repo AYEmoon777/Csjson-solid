@@ -171,6 +171,16 @@ private data class NativeAsrSnapshot(
     val tinyArch: String,
     val tinyThreads: Int,
     val tinyInferMs: Long,
+    val kirinkiAvailable: Boolean,
+    val kirinkiLoadError: String,
+    val kirinkiReady: Boolean,
+    val kirinkiMb: Long,
+    val kirinkiDownloading: Boolean,
+    val kirinkiProgress: Int,
+    val kirinkiStatus: String,
+    val kirinkiArch: String,
+    val kirinkiThreads: Int,
+    val kirinkiInferMs: Long,
 )
 
 private fun safeReadNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSnapshot {
@@ -218,6 +228,16 @@ private fun safeReadNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSn
             tinyArch = "",
             tinyThreads = 0,
             tinyInferMs = 0L,
+            kirinkiAvailable = false,
+            kirinkiLoadError = "",
+            kirinkiReady = false,
+            kirinkiMb = 0L,
+            kirinkiDownloading = false,
+            kirinkiProgress = 0,
+            kirinkiStatus = "",
+            kirinkiArch = "",
+            kirinkiThreads = 0,
+            kirinkiInferMs = 0L,
         )
     }
 }
@@ -299,6 +319,16 @@ private fun readNativeAsrSnapshot(ctx: android.content.Context): NativeAsrSnapsh
         tinyArch = try { TinyAsrLocalRecognizer.getLastRuntimeArch() ?: "" } catch (_: Throwable) { "" },
         tinyThreads = try { TinyAsrLocalRecognizer.getLastActiveThreads() } catch (_: Throwable) { 0 },
         tinyInferMs = try { TinyAsrLocalRecognizer.getLastInferMsStatic() } catch (_: Throwable) { 0L },
+        kirinkiAvailable = try { KirinkiLocalRecognizer.isLibraryPackaged(ctx) } catch (_: Throwable) { false },
+        kirinkiLoadError = try { KirinkiLocalRecognizer.getLibraryLoadError() ?: "" } catch (_: Throwable) { "" },
+        kirinkiReady = try { KirinkiLocalRecognizer.isModelDownloaded(ctx) } catch (_: Throwable) { false },
+        kirinkiMb = try { KirinkiLocalRecognizer.getDownloadedSizeBytes(ctx) / mb } catch (_: Throwable) { 0L },
+        kirinkiDownloading = try { KirinkiLocalRecognizer.isDownloading() } catch (_: Throwable) { false },
+        kirinkiProgress = try { KirinkiLocalRecognizer.getDownloadProgress() } catch (_: Throwable) { 0 },
+        kirinkiStatus = try { KirinkiLocalRecognizer.getDownloadStatus() ?: "" } catch (_: Throwable) { "" },
+        kirinkiArch = try { KirinkiLocalRecognizer.getLastRuntimeArch() ?: "" } catch (_: Throwable) { "" },
+        kirinkiThreads = try { KirinkiLocalRecognizer.getLastActiveThreads() } catch (_: Throwable) { 0 },
+        kirinkiInferMs = try { KirinkiLocalRecognizer.getLastInferMsStatic() } catch (_: Throwable) { 0L },
     )
 }
 
@@ -326,7 +356,7 @@ private fun NativeAsrControlScreen(
         while (true) {
             val next = withContext(Dispatchers.IO) { safeReadNativeAsrSnapshot(context) }
             snapshot = next
-            val busy = next.sherpaDownloading || next.openAsrDownloading || next.tinyDownloading
+            val busy = next.sherpaDownloading || next.openAsrDownloading || next.tinyDownloading || next.kirinkiDownloading
             delay(if (busy) 550L else 1200L)
         }
     }
@@ -337,6 +367,7 @@ private fun NativeAsrControlScreen(
         Triple(LiveSubtitleEngine.LOCAL_MODEL_STREAMING_SENSEVOICE, "流式版", snapshot.sherpaInt8Ready || snapshot.sherpaFp32Ready),
         Triple(LiveSubtitleEngine.LOCAL_MODEL_OPENASR, "OpenASR", snapshot.openAsrAvailable && (snapshot.openAsrQ4Ready || snapshot.openAsrQ8Ready || snapshot.openAsrFp16Ready)),
         Triple(LiveSubtitleEngine.LOCAL_MODEL_TINYASR, "TinyASR", snapshot.tinyAvailable && snapshot.tinyReady),
+        Triple(LiveSubtitleEngine.LOCAL_MODEL_KIRINKI_GLOBAL, "Kirinki", snapshot.kirinkiAvailable && snapshot.kirinkiReady),
     )
 
     Scaffold(
@@ -462,8 +493,16 @@ private fun NativeAsrControlScreen(
                     onCancel = { TinyAsrLocalRecognizer.cancelDownload(context) },
                 )
             }
+            if (snapshot.kirinkiDownloading) {
+                DownloadProgressCard(
+                    title = snapshot.kirinkiStatus.ifBlank { "正在下载 Kirinki-Global (${snapshot.kirinkiProgress}%)" },
+                    progress = snapshot.kirinkiProgress,
+                    accentColor = MaterialTheme.colorScheme.secondary,
+                    onCancel = { KirinkiLocalRecognizer.cancelDownload(context) },
+                )
+            }
 
-            // 2. 5-Engine Selector Strip + Active Engine Detail Card
+            // 2. 6-Engine Selector Strip + Active Engine Detail Card
             ElevatedCard(
                 colors = CardDefaults.elevatedCardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
@@ -570,6 +609,23 @@ private fun NativeAsrControlScreen(
                                         confirmDeleteKey = ""
                                     } else {
                                         confirmDeleteKey = "tinyasr"
+                                    }
+                                },
+                            )
+                        }
+
+                        LiveSubtitleEngine.LOCAL_MODEL_KIRINKI_GLOBAL -> {
+                            KirinkiDetailSection(
+                                snapshot = snapshot,
+                                confirmDeleteKey = confirmDeleteKey,
+                                onDownload = { KirinkiLocalRecognizer.startModelDownload(context) },
+                                onDelete = {
+                                    if (confirmDeleteKey == "kirinki") {
+                                        KirinkiLocalRecognizer.deleteModel(context)
+                                        FloatingPipService.notifySubtitleModelChangedStatic()
+                                        confirmDeleteKey = ""
+                                    } else {
+                                        confirmDeleteKey = "kirinki"
                                     }
                                 },
                             )
@@ -751,6 +807,23 @@ private fun NativeAsrControlScreen(
                                 }
                                 if (snapshot.tinyInferMs > 0) {
                                     append(" · ${snapshot.tinyInferMs}ms")
+                                }
+                            }
+                        } else {
+                            "未内置"
+                        },
+                    )
+                    RuntimeStatusRow(
+                        name = "Kirinki-Global (arm64)",
+                        ready = snapshot.kirinkiAvailable,
+                        detail = if (snapshot.kirinkiAvailable) {
+                            buildString {
+                                append("已内置")
+                                if (snapshot.kirinkiArch.isNotBlank() && snapshot.kirinkiThreads > 0) {
+                                    append(" · ${snapshot.kirinkiArch}×${snapshot.kirinkiThreads}")
+                                }
+                                if (snapshot.kirinkiInferMs > 0) {
+                                    append(" · ${snapshot.kirinkiInferMs}ms")
                                 }
                             }
                         } else {
@@ -1064,6 +1137,92 @@ private fun TinyAsrDetailSection(
         } else if (!snapshot.tinyDownloading) {
             Button(onClick = onDownload) {
                 Text("下载 INT4")
+            }
+        }
+    }
+}
+
+@Composable
+private fun KirinkiDetailSection(
+    snapshot: NativeAsrSnapshot,
+    confirmDeleteKey: String,
+    onDownload: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Text(
+        text = "FeanorLabs Kirinki-Global 12语离线模型 (~133MB · Apache-2.0)，零外部依赖 C++20/NEON 推理，支持日/中/英/韩等12语识别与口语语气词清理。",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    Surface(
+        color = if (snapshot.kirinkiAvailable) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+        } else {
+            MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+        },
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                text = if (snapshot.kirinkiAvailable) {
+                    "已内置 Kirinki arm64 原生 C++20/NEON 推理库，下载权重后即可离线直连推理。"
+                } else {
+                    "当前安装包未内置 Kirinki arm64 原生库，启用时将自动回退 SenseVoice ONNX。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (snapshot.kirinkiAvailable) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onTertiaryContainer
+                },
+            )
+            if (!snapshot.kirinkiAvailable && snapshot.kirinkiLoadError.isNotBlank()) {
+                Text(
+                    text = "诊断: ${snapshot.kirinkiLoadError}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f),
+                )
+            }
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = if (snapshot.kirinkiReady) {
+                "${if (snapshot.kirinkiAvailable) "已就绪" else "已缓存"} · ${snapshot.kirinkiMb}MB"
+            } else {
+                "未下载"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (snapshot.kirinkiReady && snapshot.kirinkiAvailable) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        if (snapshot.kirinkiReady) {
+            OutlinedButton(
+                onClick = onDelete,
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = if (confirmDeleteKey == "kirinki") {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                ),
+            ) {
+                Text(if (confirmDeleteKey == "kirinki") "确认删除" else "清理模型")
+            }
+        } else if (!snapshot.kirinkiDownloading) {
+            Button(onClick = onDownload) {
+                Text("下载 133MB")
             }
         }
     }
