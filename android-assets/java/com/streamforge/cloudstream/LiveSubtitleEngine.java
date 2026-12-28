@@ -619,7 +619,7 @@ public class LiveSubtitleEngine {
     }
 
     public static int clampSyncOffsetMs(int raw) {
-        return Math.max(-2000, Math.min(2000, raw));
+        return Math.max(-6000, Math.min(6000, raw));
     }
 
     public static int clampStreamingChunkMs(int raw) {

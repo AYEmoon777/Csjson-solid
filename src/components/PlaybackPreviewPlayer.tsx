@@ -3645,7 +3645,7 @@ export const PlaybackPreviewPlayer = forwardRef<
 
   const stepSubtitleTimeline = useCallback(
     (deltaMs: number) => {
-      setSyncOffsetMs((v) => Math.max(-2000, Math.min(2000, v + deltaMs)));
+      setSyncOffsetMs((v) => Math.max(-6000, Math.min(6000, v + deltaMs)));
       pulseTimelineActive(1400);
     },
     [pulseTimelineActive]
@@ -6620,12 +6620,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                       type="button"
                       data-testid="subtitle-timeline-minus-btn"
                       data-no-yt-drag="true"
-                      disabled={syncOffsetMs <= -2000}
+                      disabled={syncOffsetMs <= -6000}
                       aria-label="字幕延后 0.2 秒"
                       title="字幕延后 0.2s（长按连续调整）"
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        if (syncOffsetMs <= -2000) return;
+                        if (syncOffsetMs <= -6000) return;
                         startTimelineArrowHold(-200);
                       }}
                       onPointerUp={(e) => {
@@ -6699,12 +6699,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                       type="button"
                       data-testid="subtitle-timeline-plus-btn"
                       data-no-yt-drag="true"
-                      disabled={syncOffsetMs >= 2000}
+                      disabled={syncOffsetMs >= 6000}
                       aria-label="字幕提前 0.2 秒"
                       title="字幕提前 0.2s（长按连续调整）"
                       onPointerDown={(e) => {
                         e.stopPropagation();
-                        if (syncOffsetMs >= 2000) return;
+                        if (syncOffsetMs >= 6000) return;
                         startTimelineArrowHold(200);
                       }}
                       onPointerUp={(e) => {
@@ -9113,7 +9113,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                           </div>
                         </div>
 
-                        {/* Live Lip-Sync Offset Slider (-2000ms .. +2000ms) */}
+                        {/* Live Lip-Sync Offset Slider (-6000ms .. +6000ms) */}
                         <div className="space-y-1">
                           <div className="flex items-center justify-between text-[9px]">
                             <span className="text-slate-300 font-medium">实时唇音偏移（免重载生效）</span>
@@ -9124,15 +9124,15 @@ export const PlaybackPreviewPlayer = forwardRef<
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => setSyncOffsetMs((v) => Math.max(-2000, v - 200))}
+                              onClick={() => setSyncOffsetMs((v) => Math.max(-6000, v - 200))}
                               className="rounded bg-slate-950/80 border border-white/10 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/10 shrink-0"
                             >
                               -0.2s
                             </button>
                             <input
                               type="range"
-                              min={-2000}
-                              max={2000}
+                              min={-6000}
+                              max={6000}
                               step={100}
                               value={syncOffsetMs}
                               onChange={(e) => setSyncOffsetMs(Number(e.target.value))}
@@ -9140,7 +9140,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                             />
                             <button
                               type="button"
-                              onClick={() => setSyncOffsetMs((v) => Math.min(2000, v + 200))}
+                              onClick={() => setSyncOffsetMs((v) => Math.min(6000, v + 200))}
                               className="rounded bg-slate-950/80 border border-white/10 px-1.5 py-0.5 text-[9px] text-slate-200 hover:bg-white/10 shrink-0"
                             >
                               +0.2s

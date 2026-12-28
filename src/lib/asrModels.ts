@@ -164,7 +164,7 @@ export function normalizeSyncStrategy(raw: unknown): AsrSyncStrategy {
 
 export function clampSyncOffsetMs(raw: unknown): number {
   const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : 0;
-  return Math.max(-2000, Math.min(2000, n));
+  return Math.max(-6000, Math.min(6000, n));
 }
 
 export function clampStreamingChunkMs(raw: unknown): number {
