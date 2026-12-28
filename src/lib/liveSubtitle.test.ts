@@ -4,6 +4,7 @@ import {
   appendSubtitleHistory,
   buildNormalizedEnergyCurve,
   bytesToBase64,
+  classifyJapaneseUtteranceKind,
   cleanCloudSubtitleJapanese,
   computeAdaptiveSubtitleChunkLimits,
   computeFloatRms,
@@ -11,9 +12,11 @@ import {
   computeOptimalSyncLeadMs,
   downsampleFloat32ToInt16,
   encodePcm16ToWavBytes,
+  estimateCinemaPrebufferEtaMs,
   extractAudioTrackFromMpegTs,
   isLikelySpeechRmsFrames,
   loadSubtitlePrefs,
+  mergeAdjacentCinemaCues,
   normalizeSubtitleLine,
   pickActiveSubtitleCue,
   resolveAutoSubtitlePlan,
@@ -324,20 +327,23 @@ describe('liveSubtitle utilities', () => {
       assert.equal(migrated.senseVoicePrecision, 'int8');
       assert.equal(migrated.tinyAsrDecodeMode, 'accurate');
       assert.equal(migrated.timelineLocked, false);
+      assert.equal(migrated.cinemaMode, false);
 
-      // Explicit save & reload preserves TinyASR + FP32 + balanced decode mode + timelineLocked
+      // Explicit save & reload preserves TinyASR + FP32 + balanced decode mode + timelineLocked + cinemaMode
       saveSubtitlePrefs({
         ...migrated,
         localModel: 'tinyasr',
         senseVoicePrecision: 'fp32',
         tinyAsrDecodeMode: 'balanced',
         timelineLocked: true,
+        cinemaMode: true,
       });
       const reloaded = loadSubtitlePrefs();
       assert.equal(reloaded.localModel, 'tinyasr');
       assert.equal(reloaded.senseVoicePrecision, 'fp32');
       assert.equal(reloaded.tinyAsrDecodeMode, 'balanced');
       assert.equal(reloaded.timelineLocked, true);
+      assert.equal(reloaded.cinemaMode, true);
 
       // Invalid values fall back safely (never allow fake fp32 on TinyASR etc.)
       store.set(
@@ -428,5 +434,95 @@ describe('liveSubtitle utilities', () => {
     const balLead = computeOptimalSyncLeadMs(800, 1250, undefined, 'balanced');
     const highLead = computeOptimalSyncLeadMs(800, 1950, undefined, 'high_accuracy');
     assert.ok(lowLead < balLead && balLead < highLead);
+  });
+
+  it('keeps Japanese interjections standalone while merging fluent movie sentences within readable bounds', () => {
+    assert.equal(classifyJapaneseUtteranceKind('えっ！', 500), 'short_standalone');
+    assert.equal(classifyJapaneseUtteranceKind('うんうん', 1400), 'short_standalone');
+    assert.equal(classifyJapaneseUtteranceKind('ちょっと待って', 1900), 'sentence');
+    assert.equal(classifyJapaneseUtteranceKind('大丈夫', 1800), 'short_standalone');
+    assert.equal(classifyJapaneseUtteranceKind('今日は本当にいい天気ですね', 2200), 'sentence');
+    assert.equal(classifyJapaneseUtteranceKind('行くよ', 800), 'short_standalone');
+
+    const cues = [
+      // Interjection must stay solo
+      { id: 'c0', startMs: 1000, endMs: 1450, ja: 'えっ', zh: '咦' },
+      // Two short consecutive sentence clauses with small gap (180ms) -> merge into one movie line
+      {
+        id: 'c1',
+        startMs: 1600,
+        endMs: 3100,
+        ja: '明日は朝から',
+        zh: '明天从早上开始',
+        energyCurve: [0, 0.5, 1],
+        asrLatencyMs: 600,
+      },
+      {
+        id: 'c2',
+        startMs: 3280,
+        endMs: 4900,
+        ja: 'みんなで海に行こう',
+        zh: '大家一起去海边吧',
+        energyCurve: [0, 0.6, 1],
+        asrLatencyMs: 800,
+      },
+      // Breath pause (600ms) -> MUST NOT merge
+      {
+        id: 'c3',
+        startMs: 5500,
+        endMs: 7100,
+        ja: 'お弁当も作っていくよ',
+        zh: '也会做便当带去哦',
+      },
+      // Would exceed 5.2s combined duration -> MUST NOT merge
+      {
+        id: 'c4',
+        startMs: 7250,
+        endMs: 11200,
+        ja: '楽しみだなあ本当に最高の日になりそう',
+        zh: '真期待啊感觉会是很棒的一天',
+      },
+    ];
+
+    const merged = mergeAdjacentCinemaCues(cues);
+    assert.equal(merged.length, 4);
+    assert.equal(merged[0].ja, 'えっ');
+    assert.equal(merged[1].ja, '明日は朝から みんなで海に行こう');
+    assert.equal(merged[1].zh, '明天从早上开始 大家一起去海边吧');
+    assert.equal(merged[1].startMs, 1600);
+    assert.equal(merged[1].endMs, 4900);
+    assert.equal(merged[1].asrLatencyMs, 700);
+    assert.equal(merged[1].energyCurve?.length, 32);
+    assert.equal(merged[1].energyCurve?.[31], 1);
+    assert.equal(merged[2].ja, 'お弁当も作っていくよ');
+    assert.equal(merged[3].ja, '楽しみだなあ本当に最高の日になりそう');
+
+    // ETA estimator respects target reached, concurrency, and clamping
+    assert.equal(
+      estimateCinemaPrebufferEtaMs({
+        targetCues: 3,
+        bufferedCues: 3,
+        measuredLatencyMs: 900,
+        measuredDecodeMs: 150,
+        concurrency: 3,
+      }),
+      0
+    );
+    const parallelEta = estimateCinemaPrebufferEtaMs({
+      targetCues: 3,
+      bufferedCues: 0,
+      measuredLatencyMs: 900,
+      measuredDecodeMs: 150,
+      concurrency: 3,
+    });
+    const serialEta = estimateCinemaPrebufferEtaMs({
+      targetCues: 3,
+      bufferedCues: 0,
+      measuredLatencyMs: 900,
+      measuredDecodeMs: 150,
+      concurrency: 1,
+    });
+    assert.ok(parallelEta < serialEta, `Expected parallel ETA (${parallelEta}) < serial ETA (${serialEta})`);
+    assert.ok(parallelEta >= 600 && serialEta <= 18000);
   });
 });

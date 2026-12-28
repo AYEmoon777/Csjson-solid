@@ -24,6 +24,7 @@ import {
   Download,
   ExternalLink,
   FastForward,
+  Film,
   Layers,
   Loader2,
   Lock,
@@ -450,6 +451,22 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [subtitleTimelineLocked, setSubtitleTimelineLocked] = useState<boolean>(
     () => loadSubtitlePrefs().timelineLocked === true
   );
+  const [cinemaMode, setCinemaMode] = useState<boolean>(
+    () => loadSubtitlePrefs().cinemaMode === true
+  );
+  const [cinemaPrebufferState, setCinemaPrebufferState] = useState<{
+    buffering: boolean;
+    bufferedCueCount: number;
+    targetCueCount: number;
+    etaMs: number;
+    readyFlash: boolean;
+  }>({
+    buffering: false,
+    bufferedCueCount: 0,
+    targetCueCount: 3,
+    etaMs: 0,
+    readyFlash: false,
+  });
   const [subtitleTimelineActive, setSubtitleTimelineActive] = useState(false);
   const [subtitleTimelineToast, setSubtitleTimelineToast] = useState<{
     kind: 'locked' | 'unlocked' | 'reset';
@@ -623,6 +640,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   const streamingOverlapMsRef = useRef<number>(streamingOverlapMs);
   const syncStrategyRef = useRef<AsrSyncStrategy>(syncStrategy);
   const syncOffsetMsRef = useRef<number>(syncOffsetMs);
+  const cinemaModeRef = useRef<boolean>(cinemaMode);
   const dragStateRef = useRef<{
     pointerId: number;
     startX: number;
@@ -3555,6 +3573,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     streamingOverlapMsRef.current = streamingOverlapMs;
     syncStrategyRef.current = syncStrategy;
     syncOffsetMsRef.current = syncOffsetMs;
+    cinemaModeRef.current = cinemaMode;
     saveSubtitlePrefs({
       mode: subtitleMode,
       fontSize: subtitleFontSize,
@@ -3575,6 +3594,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       syncStrategy,
       syncOffsetMs,
       timelineLocked: subtitleTimelineLocked,
+      cinemaMode,
       animeCustomUrl,
     });
   }, [
@@ -3598,6 +3618,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     syncStrategy,
     syncOffsetMs,
     subtitleTimelineLocked,
+    cinemaMode,
     animeCustomUrl,
   ]);
 
@@ -3990,6 +4011,13 @@ export const PlaybackPreviewPlayer = forwardRef<
         onSyncState: (st) => {
           if (st.leadMs > 0) setSubtitleSyncLeadMs(st.leadMs);
           if (st.measuredLatencyMs >= 0) setSubtitleMeasuredLatencyMs(st.measuredLatencyMs);
+          setCinemaPrebufferState({
+            buffering: Boolean(st.buffering),
+            bufferedCueCount: typeof st.bufferedCueCount === 'number' ? st.bufferedCueCount : 0,
+            targetCueCount: typeof st.targetCueCount === 'number' ? st.targetCueCount : 3,
+            etaMs: typeof st.etaMs === 'number' ? st.etaMs : 0,
+            readyFlash: Boolean(st.readyFlash),
+          });
         },
       },
       {
@@ -4010,6 +4038,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         syncOffsetMs: syncOffsetMsRef.current,
         syncStrategy: syncStrategyRef.current,
         vadMode: vadModeRef.current,
+        cinemaMode: cinemaModeRef.current,
         streamingChunkMs: streamingChunkMsRef.current,
         streamingOverlapMs: streamingOverlapMsRef.current,
         proxyMediaUrl,
@@ -4120,6 +4149,17 @@ export const PlaybackPreviewPlayer = forwardRef<
   useEffect(() => {
     webSubtitleTapRef.current?.setVadMode?.(vadMode);
   }, [vadMode]);
+
+  useEffect(() => {
+    webSubtitleTapRef.current?.setCinemaMode?.(cinemaMode);
+    if (!cinemaMode || !subtitleEnabled) {
+      setCinemaPrebufferState((prev) =>
+        prev.buffering || prev.readyFlash
+          ? { buffering: false, bufferedCueCount: 0, targetCueCount: 3, etaMs: 0, readyFlash: false }
+          : prev
+      );
+    }
+  }, [cinemaMode, subtitleEnabled]);
 
   // Keep SolidJS telemetry island updated outside React's render phase
   useEffect(() => {
@@ -6838,6 +6878,95 @@ export const PlaybackPreviewPlayer = forwardRef<
                 </div>
               )}
 
+            {/* Compact movie-style subtitle pre-buffer overlay with live ETA & manual unlock */}
+            {cinemaMode &&
+              subtitleEnabled &&
+              (cinemaPrebufferState.buffering || cinemaPrebufferState.readyFlash) &&
+              !isFloating &&
+              !pendingMode &&
+              !errorMsg &&
+              !isPhoneOverlayActive &&
+              !isSystemPip && (
+                <div
+                  data-testid="cinema-prebuffer-overlay"
+                  data-no-yt-drag="true"
+                  className="pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 z-[29] flex justify-center px-4"
+                >
+                  {cinemaPrebufferState.readyFlash && !cinemaPrebufferState.buffering ? (
+                    <div className="inline-flex items-center gap-1.5 h-8 rounded-full bg-emerald-950/88 border border-emerald-400/40 px-3 text-[11px] font-medium text-emerald-100 shadow-[0_6px_22px_rgba(0,0,0,0.55)]">
+                      <Check className="h-3.5 w-3.5 text-emerald-300 shrink-0" />
+                      <span>字幕已就绪 · 开始播放</span>
+                    </div>
+                  ) : (
+                    <div className="pointer-events-auto w-full max-w-[268px] rounded-xl bg-slate-950/90 border border-cyan-400/25 px-3.5 py-2.5 text-white shadow-[0_10px_28px_rgba(0,0,0,0.62)]">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-cyan-100">
+                          <Film className="h-3.5 w-3.5 text-cyan-300 shrink-0" />
+                          <span>影视字幕预热中</span>
+                        </div>
+                        <span className="tabular-nums text-[10px] font-medium text-slate-300">
+                          {Math.min(cinemaPrebufferState.bufferedCueCount, cinemaPrebufferState.targetCueCount)} / {cinemaPrebufferState.targetCueCount} 句
+                        </span>
+                      </div>
+
+                      <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                        <div
+                          className="h-full rounded-full bg-cyan-400 transition-[width] duration-200 ease-out"
+                          style={{
+                            width: `${Math.max(
+                              12,
+                              Math.min(
+                                100,
+                                Math.round(
+                                  (Math.min(cinemaPrebufferState.bufferedCueCount, cinemaPrebufferState.targetCueCount) /
+                                    Math.max(1, cinemaPrebufferState.targetCueCount)) *
+                                    100
+                                )
+                              )
+                            )}%`,
+                          }}
+                        />
+                      </div>
+
+                      <div className="mt-2 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <div className="inline-flex items-center gap-1">
+                            {Array.from({ length: cinemaPrebufferState.targetCueCount }).map((_, idx) => (
+                              <span
+                                key={idx}
+                                className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                                  idx < cinemaPrebufferState.bufferedCueCount
+                                    ? 'bg-cyan-300'
+                                    : 'bg-white/25'
+                                }`}
+                              />
+                            ))}
+                          </div>
+                          <span className="tabular-nums text-[10px] text-slate-300">
+                            {cinemaPrebufferState.etaMs > 0
+                              ? `预计 ~${(cinemaPrebufferState.etaMs / 1000).toFixed(1)}s`
+                              : '即将开播'}
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          data-testid="cinema-prebuffer-unlock-btn"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            webSubtitleTapRef.current?.skipSyncWait();
+                          }}
+                          className="inline-flex items-center gap-1 h-6 rounded-md bg-white/12 hover:bg-white/20 border border-white/15 px-2 text-[10px] font-medium text-white transition-colors"
+                        >
+                          <Play className="h-2.5 w-2.5 fill-current shrink-0" />
+                          <span>立即播放</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
             {/* Cinema skeleton (initial manifest/stream parse) & frosted indicator (mid-playback rebuffer) for Web <video> */}
             {!isSpeedBoost2x &&
               !pendingMode &&
@@ -8296,6 +8425,25 @@ export const PlaybackPreviewPlayer = forwardRef<
                   >
                     <Music2 className="h-2.5 w-2.5 shrink-0" />
                     <span>KTV</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="subtitle-cinema-toggle-btn"
+                    onClick={() => setCinemaMode((v) => !v)}
+                    title={
+                      cinemaMode
+                        ? '影视字幕已开启：点播预热 3 句后自动开播，智能断句保留语气短词并合并长句（直播与跨域直链自动直出）'
+                        : '开启影视字幕：先后台预热 3 句再自动播放，像电影字幕一样流畅连贯'
+                    }
+                    className={`inline-flex items-center gap-1 min-h-[24px] px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                      cinemaMode
+                        ? 'bg-cyan-500/20 border-cyan-400/40 text-cyan-200 hover:bg-cyan-500/30'
+                        : 'bg-slate-800/90 border-white/10 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Film className="h-2.5 w-2.5 shrink-0" />
+                    <span>影视字幕</span>
                   </button>
 
                   <div

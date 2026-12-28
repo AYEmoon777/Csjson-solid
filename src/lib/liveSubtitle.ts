@@ -64,6 +64,7 @@ export interface SubtitlePrefs {
   syncStrategy: AsrSyncStrategy;
   syncOffsetMs: number;
   timelineLocked?: boolean;
+  cinemaMode?: boolean;
   animeCustomUrl: string;
 }
 
@@ -115,6 +116,7 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
     syncStrategy: 'auto',
     syncOffsetMs: 0,
     timelineLocked: false,
+    cinemaMode: false,
     animeCustomUrl: '',
   };
   try {
@@ -159,6 +161,7 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
     const syncStrategy: AsrSyncStrategy = normalizeSyncStrategy(parsed.syncStrategy);
     const syncOffsetMs = clampSyncOffsetMs(parsed.syncOffsetMs);
     const timelineLocked = typeof parsed.timelineLocked === 'boolean' ? parsed.timelineLocked : false;
+    const cinemaMode = typeof parsed.cinemaMode === 'boolean' ? parsed.cinemaMode : false;
     const animeCustomUrl =
       typeof parsed.animeCustomUrl === 'string' ? parsed.animeCustomUrl.trim() : '';
     return {
@@ -181,6 +184,7 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
       syncStrategy,
       syncOffsetMs,
       timelineLocked,
+      cinemaMode,
       animeCustomUrl,
     };
   } catch {
@@ -755,6 +759,11 @@ export interface WebSubtitleSyncStatus {
   leadMs: number;
   measuredLatencyMs: number;
   lookAheadActive: boolean;
+  cinemaMode?: boolean;
+  bufferedCueCount?: number;
+  targetCueCount?: number;
+  etaMs?: number;
+  readyFlash?: boolean;
 }
 
 export interface WebSubtitleTapCallbacks {
@@ -805,6 +814,7 @@ export interface WebSubtitleTapOptions {
   syncOffsetMs?: number;
   syncStrategy?: AsrSyncStrategy;
   vadMode?: AsrVadMode;
+  cinemaMode?: boolean;
   streamingChunkMs?: number;
   streamingOverlapMs?: number;
   /** Optional same-origin proxy URL for non-HLS cross-origin MP4 shadow capture on Web */
@@ -821,6 +831,7 @@ export interface WebSubtitleTapController {
   setSyncOffsetMs?: (offsetMs: number) => void;
   setSyncStrategy?: (strategy: AsrSyncStrategy) => void;
   setVadMode?: (mode: AsrVadMode) => void;
+  setCinemaMode?: (enabled: boolean) => void;
 }
 
 /**
@@ -1176,6 +1187,16 @@ export function startWebVideoSubtitleTap(
   let currentSyncOffsetMs = clampSyncOffsetMs(opts.syncOffsetMs);
   let currentSyncStrategy: AsrSyncStrategy = normalizeSyncStrategy(opts.syncStrategy);
   let currentVadMode: AsrVadMode = normalizeVadMode(opts.vadMode);
+  let currentCinemaMode = Boolean(opts.cinemaMode);
+  const CINEMA_TARGET_CUES = 3;
+  const CINEMA_SAFETY_TIMEOUT_MS = 12_000;
+  let measuredDecodeMs = 0;
+  let cinemaReadyFlash = false;
+  let cinemaManualUnlock = false;
+  let cinemaEtaRemainingMs = 0;
+  let cinemaDeadlineAtWall = 0;
+  let cinemaEtaTickTimer: number | null = null;
+  let cinemaReadyFlashTimer: number | null = null;
 
   let stopped = false;
   const activeAbortControllers = new Set<AbortController>();
@@ -1304,13 +1325,37 @@ export function startWebVideoSubtitleTap(
     });
   const MAX_CONCURRENT_REQUESTS = isLocalNativeRoute ? 1 : 3;
 
+  const countUpcomingBufferedCues = () => {
+    const curPlayMs = (Number.isFinite(video.currentTime) ? video.currentTime : 0) * 1000;
+    return cueQueue.filter((c) => c.endMs > curPlayMs - 300).length;
+  };
+
+  const isVodStream = () => Number.isFinite(video.duration) && video.duration > 15;
+
   const emitSyncState = () => {
+    const bufferedCueCount = countUpcomingBufferedCues();
     callbacks.onSyncState?.({
-      buffering: false,
+      buffering: syncBuffering,
       leadMs: targetLeadMs,
       measuredLatencyMs,
       lookAheadActive,
+      cinemaMode: currentCinemaMode,
+      bufferedCueCount,
+      targetCueCount: CINEMA_TARGET_CUES,
+      etaMs: syncBuffering ? Math.max(0, cinemaEtaRemainingMs) : 0,
+      readyFlash: cinemaReadyFlash,
     });
+  };
+
+  const stopCinemaTimers = () => {
+    if (cinemaEtaTickTimer !== null) {
+      window.clearInterval(cinemaEtaTickTimer);
+      cinemaEtaTickTimer = null;
+    }
+    if (prebufferDeadlineTimer !== null) {
+      window.clearTimeout(prebufferDeadlineTimer);
+      prebufferDeadlineTimer = null;
+    }
   };
 
   const clearBuffers = () => {
@@ -1324,17 +1369,123 @@ export function startWebVideoSubtitleTap(
     softDipStartWall = 0;
   };
 
-  const finishSyncPrebuffer = () => {
+  const finishSyncPrebuffer = (showReadyFlash = false) => {
+    const wasBuffering = syncBuffering;
+    const shouldResume = pausedMainForSync && !stopped;
     syncBuffering = false;
-    if (prebufferDeadlineTimer !== null) {
-      window.clearTimeout(prebufferDeadlineTimer);
-      prebufferDeadlineTimer = null;
+    pausedMainForSync = false;
+    cinemaEtaRemainingMs = 0;
+    cinemaDeadlineAtWall = 0;
+    stopCinemaTimers();
+    if (shadowVideo && !stopped) {
+      shadowVideo.playbackRate = getStrategyTiming().catchUpRate;
+    }
+    if (showReadyFlash && wasBuffering && !stopped) {
+      cinemaReadyFlash = true;
+      if (cinemaReadyFlashTimer !== null) {
+        window.clearTimeout(cinemaReadyFlashTimer);
+      }
+      cinemaReadyFlashTimer = window.setTimeout(() => {
+        cinemaReadyFlashTimer = null;
+        cinemaReadyFlash = false;
+        if (!stopped) emitSyncState();
+      }, 720);
+    } else if (!showReadyFlash) {
+      cinemaReadyFlash = false;
+      if (cinemaReadyFlashTimer !== null) {
+        window.clearTimeout(cinemaReadyFlashTimer);
+        cinemaReadyFlashTimer = null;
+      }
     }
     emitSyncState();
-    if (pausedMainForSync && !stopped) {
-      pausedMainForSync = false;
+    if (shouldResume) {
       void video.play().catch(() => {});
     }
+  };
+
+  const beginCinemaPrebuffer = () => {
+    if (
+      stopped ||
+      !currentCinemaMode ||
+      !lookAheadActive ||
+      !isVodStream() ||
+      cinemaManualUnlock
+    ) {
+      return;
+    }
+    const buffered = countUpcomingBufferedCues();
+    if (buffered >= CINEMA_TARGET_CUES) {
+      if (syncBuffering) finishSyncPrebuffer(true);
+      return;
+    }
+    if (syncBuffering) return;
+    syncBuffering = true;
+    cinemaReadyFlash = false;
+    if (cinemaReadyFlashTimer !== null) {
+      window.clearTimeout(cinemaReadyFlashTimer);
+      cinemaReadyFlashTimer = null;
+    }
+    pausedMainForSync = true;
+    try {
+      video.pause();
+    } catch {
+      // ignore pause errors
+    }
+    if (shadowVideo && !stopped) {
+      shadowVideo.playbackRate = 1.6;
+      if (shadowVideo.paused && !shadowVideo.ended) {
+        void shadowVideo.play().catch(() => {});
+      }
+    }
+    const estMs = estimateCinemaPrebufferEtaMs({
+      targetCues: CINEMA_TARGET_CUES,
+      bufferedCues: buffered,
+      measuredLatencyMs,
+      measuredDecodeMs,
+      concurrency: MAX_CONCURRENT_REQUESTS,
+    });
+    cinemaEtaRemainingMs = estMs;
+    cinemaDeadlineAtWall = Date.now() + CINEMA_SAFETY_TIMEOUT_MS;
+    stopCinemaTimers();
+    cinemaEtaTickTimer = window.setInterval(() => {
+      if (stopped || !syncBuffering) {
+        stopCinemaTimers();
+        return;
+      }
+      const curBuffered = countUpcomingBufferedCues();
+      if (curBuffered >= CINEMA_TARGET_CUES) {
+        finishSyncPrebuffer(true);
+        return;
+      }
+      const dynamicEta = estimateCinemaPrebufferEtaMs({
+        targetCues: CINEMA_TARGET_CUES,
+        bufferedCues: curBuffered,
+        measuredLatencyMs,
+        measuredDecodeMs,
+        concurrency: MAX_CONCURRENT_REQUESTS,
+      });
+      const safetyLeft = Math.max(0, cinemaDeadlineAtWall - Date.now());
+      if (safetyLeft <= 0) {
+        finishSyncPrebuffer(false);
+        return;
+      }
+      // Smoothly tick down while adapting to faster/slower real latency
+      cinemaEtaRemainingMs = Math.min(
+        safetyLeft,
+        Math.max(300, Math.round(cinemaEtaRemainingMs > 250 ? cinemaEtaRemainingMs - 250 : dynamicEta))
+      );
+      if (curBuffered > 0 && dynamicEta < cinemaEtaRemainingMs) {
+        cinemaEtaRemainingMs = Math.min(safetyLeft, dynamicEta);
+      }
+      emitSyncState();
+    }, 250);
+    prebufferDeadlineTimer = window.setTimeout(() => {
+      prebufferDeadlineTimer = null;
+      if (syncBuffering && !stopped) {
+        finishSyncPrebuffer(countUpcomingBufferedCues() > 0);
+      }
+    }, CINEMA_SAFETY_TIMEOUT_MS);
+    emitSyncState();
   };
 
   const beginSyncPrebuffer = (fromSec: number) => {
@@ -1344,18 +1495,25 @@ export function startWebVideoSubtitleTap(
     lastDispatchedCueId = '';
     clearBuffers();
     const safeSec = Math.max(0, fromSec);
-    syncBuffering = false;
-    pausedMainForSync = false;
+    if (syncBuffering) {
+      stopCinemaTimers();
+      syncBuffering = false;
+      pausedMainForSync = false;
+    }
     const timing = getStrategyTiming();
     try {
       const jumpSec = Math.min(2.8, targetLeadMs / 1000);
       shadowVideo.currentTime = safeSec + jumpSec * 0.5;
-      shadowVideo.playbackRate = timing.catchUpRate;
+      shadowVideo.playbackRate = currentCinemaMode && !cinemaManualUnlock ? 1.6 : timing.catchUpRate;
       void shadowVideo.play().catch(() => {});
     } catch {
       // ignore seek before ready
     }
-    emitSyncState();
+    if (currentCinemaMode && !cinemaManualUnlock && isVodStream()) {
+      beginCinemaPrebuffer();
+    } else {
+      emitSyncState();
+    }
   };
 
   const transcribePcm16Unified = async (
@@ -1483,12 +1641,18 @@ export function startWebVideoSubtitleTap(
         asrLatencyMs: rttMs,
       };
       const curPlayMs = video.currentTime * 1000;
-      cueQueue = [...cueQueue.filter((c) => c.endMs > curPlayMs - 2000), cue]
-        .sort((a, b) => a.startMs - b.startMs)
-        .slice(-40);
+      const mergedQueue = [...cueQueue.filter((c) => c.endMs > curPlayMs - 2000), cue]
+        .sort((a, b) => a.startMs - b.startMs);
+      cueQueue = (currentCinemaMode ? mergeAdjacentCinemaCues(mergedQueue) : mergedQueue).slice(-40);
 
       if (syncBuffering) {
-        finishSyncPrebuffer();
+        if (!currentCinemaMode) {
+          finishSyncPrebuffer(false);
+        } else if (countUpcomingBufferedCues() >= CINEMA_TARGET_CUES) {
+          finishSyncPrebuffer(true);
+        } else {
+          emitSyncState();
+        }
       }
       const playMs = isFromDirectMainTap ? capturedEndMs : curPlayMs + currentSyncOffsetMs;
       if (playMs >= cue.startMs - timing.preDisplayLeadMs && playMs <= cue.endMs + timing.holdAfterMs) {
@@ -1899,10 +2063,14 @@ export function startWebVideoSubtitleTap(
     const copyBuf = new ArrayBuffer(audioBytes.byteLength);
     new Uint8Array(copyBuf).set(audioBytes);
     decodingSegment = true;
+    const decodeStartedAt = performance.now();
 
     void decodeAudioCtx
       .decodeAudioData(copyBuf)
       .then((audioBuffer) => {
+        const decodeElapsed = Math.max(10, Math.round(performance.now() - decodeStartedAt));
+        measuredDecodeMs =
+          measuredDecodeMs > 0 ? Math.round(measuredDecodeMs * 0.65 + decodeElapsed * 0.35) : decodeElapsed;
         if (stopped || genAtIngest !== seekGeneration) return;
         const rate = audioBuffer.sampleRate || 48000;
         const len = audioBuffer.length;
@@ -2131,7 +2299,11 @@ export function startWebVideoSubtitleTap(
   };
 
   const onMainSeeked = () => {
+    cinemaManualUnlock = false;
     if (segmentCaptureMode) {
+      if (currentCinemaMode && isVodStream()) {
+        beginCinemaPrebuffer();
+      }
       drainPendingUtterances();
       return;
     }
@@ -2154,7 +2326,11 @@ export function startWebVideoSubtitleTap(
       lookAheadActive = true;
       video.addEventListener('seeked', onMainSeeked);
       callbacks.onStatus('正在实时识别...', '云端免费识别');
-      emitSyncState();
+      if (currentCinemaMode && isVodStream()) {
+        beginCinemaPrebuffer();
+      } else {
+        emitSyncState();
+      }
     } else {
       const isVod = Number.isFinite(video.duration) && video.duration > 15;
       if (wantSync && isVod && (typeof opts.attachShadowMedia === 'function' || opts.proxyMediaUrl)) {
@@ -2295,11 +2471,32 @@ export function startWebVideoSubtitleTap(
     setVadMode: (mode: AsrVadMode) => {
       currentVadMode = normalizeVadMode(mode);
     },
+    setCinemaMode: (enabled: boolean) => {
+      const next = Boolean(enabled);
+      if (next === currentCinemaMode) return;
+      currentCinemaMode = next;
+      cinemaManualUnlock = false;
+      if (next) {
+        if (lookAheadActive && cueQueue.length > 1) {
+          cueQueue = mergeAdjacentCinemaCues(cueQueue);
+        }
+        if (lookAheadActive && isVodStream() && countUpcomingBufferedCues() < CINEMA_TARGET_CUES) {
+          beginCinemaPrebuffer();
+          return;
+        }
+      } else if (syncBuffering) {
+        finishSyncPrebuffer(false);
+        return;
+      }
+      emitSyncState();
+    },
     skipSyncWait: () => {
-      finishSyncPrebuffer();
+      cinemaManualUnlock = true;
+      finishSyncPrebuffer(false);
     },
     reset: () => {
       seekGeneration++;
+      cinemaManualUnlock = false;
       clearBuffers();
       pendingDecodeQueue = [];
       pendingUtterances = [];
@@ -2319,11 +2516,13 @@ export function startWebVideoSubtitleTap(
         }
       }
       activeAbortControllers.clear();
-      finishSyncPrebuffer();
-      if (prebufferDeadlineTimer !== null) {
-        window.clearTimeout(prebufferDeadlineTimer);
-        prebufferDeadlineTimer = null;
+      stopCinemaTimers();
+      if (cinemaReadyFlashTimer !== null) {
+        window.clearTimeout(cinemaReadyFlashTimer);
+        cinemaReadyFlashTimer = null;
       }
+      cinemaReadyFlash = false;
+      finishSyncPrebuffer(false);
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
         rafId = null;
@@ -2473,4 +2672,160 @@ export function isLikelySpeechRmsFrames(rmsFrames: number[], baseThreshold: numb
   // Reject flat continuous drone / constant background hum
   if (mean > baseThreshold * 1.15 && cv < 0.08 && n >= 16) return false;
   return true;
+}
+
+const STANDALONE_JA_INTERJECTIONS = new Set<string>([
+  'えっ', 'え', 'ええ', 'えー', 'えっと', 'ええと',
+  'あっ', 'あ', 'ああ', 'あー', 'あの', 'あのさ', 'あのね', 'あら', 'あらま', 'あれ',
+  'おっ', 'お', 'おお', 'おー', 'おい', 'おいおい', 'おっと', 'おはよう', 'おかえり', 'おやすみ', 'お願い', 'お願いします', 'オッケー',
+  'うっ', 'うん', 'うんうん', 'うーん', 'うそ', '嘘', 'うわ', 'うわっ', 'うわあ',
+  'ん', 'んー', 'ふん', 'ふう', 'ふぅ', 'ほら', 'ほんと', '本当', 'へえ', 'へぇ', 'へっ', 'はあ', 'はぁ', 'はい', 'はーい',
+  'いいえ', 'いや', 'いいよ', 'いいぞ', 'いくぞ', 'いってらっしゃい', 'いってきます',
+  'ねえ', 'ねえねえ', 'なあ', 'なに', '何', 'なるほど', 'なるほどね', 'なんか',
+  'そう', 'そうか', 'そうそう', 'そうだ', 'そうだね', 'そうですね', 'そうかな', 'その', 'すごい', 'すごーい', 'すみません', 'さようなら',
+  'まあ', 'まあね', 'まじ', 'マジ', 'まさか', 'まさかね', '無理', 'もしもし', 'もちろん', '勿論',
+  'ちょっと', '待って', '大丈夫', 'だめ', 'ダメ', 'ちっ', 'ただいま', 'たしかに', '確かに', 'たぶん', '多分',
+  'やばい', 'ヤバい', 'やめて', 'やめろ', 'やっぱり', 'やっぱ', 'よし', 'よっしゃ',
+  'わかった', 'わかりました', 'わあ', 'わっ', 'ありがとう', 'ありがとうございます',
+  'ごめん', 'ごめんなさい', 'じゃあね', 'バイバイ', '了解', 'ok', 'OK',
+  'くそ', 'きゃあ', 'キャー', 'ぎゃあ', 'ひっ', 'むっ', 'どうした', 'どうしたの', 'ぜんぜん', '全然',
+]);
+
+/**
+ * Classifies whether a Japanese subtitle utterance is a standalone interjection/filler/short
+ * spoken phrase that should display by itself (never merged into a longer movie sentence).
+ */
+export function classifyJapaneseUtteranceKind(
+  text: string,
+  durationMs: number
+): 'short_standalone' | 'sentence' {
+  const compact = String(text || '')
+    .replace(/[\s　、。！？!?・「」『』（）()〜～….,]/g, '')
+    .trim();
+  if (!compact) return 'short_standalone';
+  if (STANDALONE_JA_INTERJECTIONS.has(compact)) {
+    return 'short_standalone';
+  }
+  const charCount = Array.from(compact).length;
+  if (durationMs <= 1050 && charCount <= 6) {
+    return 'short_standalone';
+  }
+  return 'sentence';
+}
+
+function mergeEnergyCurves(
+  first: number[] | undefined,
+  firstDurMs: number,
+  second: number[] | undefined,
+  secondDurMs: number,
+  outLen = 32
+): number[] | undefined {
+  if (!first?.length && !second?.length) return undefined;
+  const totalDur = Math.max(1, firstDurMs + secondDurMs);
+  const w1 = Math.max(0.15, Math.min(0.85, firstDurMs / totalDur));
+  const sampleAt = (curve: number[] | undefined, t: number) => {
+    if (!curve || curve.length === 0) return Math.max(0, Math.min(1, t));
+    const clamped = Math.max(0, Math.min(1, t));
+    const pos = clamped * (curve.length - 1);
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(curve.length - 1, i0 + 1);
+    const frac = pos - i0;
+    return curve[i0] * (1 - frac) + curve[i1] * frac;
+  };
+  const out: number[] = [];
+  for (let i = 0; i < outLen; i++) {
+    const t = i / Math.max(1, outLen - 1);
+    if (t <= w1) {
+      out.push(sampleAt(first, t / w1) * w1);
+    } else {
+      out.push(w1 + sampleAt(second, (t - w1) / Math.max(1e-6, 1 - w1)) * (1 - w1));
+    }
+  }
+  if (out.length > 0) out[out.length - 1] = 1;
+  return out;
+}
+
+/**
+ * Merges consecutive natural movie-sentence cues when the gap is brief and the combined line
+ * stays crisp and readable (<= 5.2s and <= 28 JA characters). Interjections, fillers, and
+ * breath pauses (>= 360ms) are strictly preserved as standalone cues.
+ */
+export function mergeAdjacentCinemaCues(cues: SubtitleSyncCue[]): SubtitleSyncCue[] {
+  if (!Array.isArray(cues) || cues.length <= 1) {
+    return Array.isArray(cues) ? cues.slice() : [];
+  }
+  const sorted = cues.slice().sort((a, b) => a.startMs - b.startMs);
+  const result: SubtitleSyncCue[] = [{ ...sorted[0] }];
+
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = result[result.length - 1];
+    const curr = sorted[i];
+    const prevCompact = prev.ja.replace(/\s+/g, '');
+    const currCompact = curr.ja.replace(/\s+/g, '');
+    const gapMs = curr.startMs - prev.endMs;
+
+    // Deduplicate identical overlapping/adjacent repeats
+    if (prevCompact && prevCompact === currCompact && gapMs <= 450 && gapMs >= -400) {
+      prev.endMs = Math.max(prev.endMs, curr.endMs);
+      if (!prev.zh && curr.zh) prev.zh = curr.zh;
+      continue;
+    }
+
+    const prevDurMs = Math.max(100, prev.endMs - prev.startMs);
+    const currDurMs = Math.max(100, curr.endMs - curr.startMs);
+    const combinedDurMs = curr.endMs - prev.startMs;
+    const combinedJaLen = Array.from(prevCompact + currCompact).length;
+
+    const canMerge =
+      gapMs >= -120 &&
+      gapMs <= 280 &&
+      combinedDurMs <= 5200 &&
+      combinedJaLen <= 28 &&
+      classifyJapaneseUtteranceKind(prev.ja, prevDurMs) === 'sentence' &&
+      classifyJapaneseUtteranceKind(curr.ja, currDurMs) === 'sentence';
+
+    if (canMerge) {
+      const mergedZh =
+        prev.zh && curr.zh
+          ? prev.zh === curr.zh
+            ? prev.zh
+            : `${prev.zh} ${curr.zh}`
+          : prev.zh || curr.zh;
+      const prevLat = prev.asrLatencyMs ?? 0;
+      const currLat = curr.asrLatencyMs ?? 0;
+      const avgLat = prevLat > 0 && currLat > 0 ? Math.round((prevLat + currLat) * 0.5) : prevLat || currLat || undefined;
+      result[result.length - 1] = {
+        ...prev,
+        endMs: Math.max(prev.endMs, curr.endMs),
+        ja: [prev.ja, curr.ja].filter(Boolean).join(' '),
+        zh: mergedZh,
+        energyCurve: mergeEnergyCurves(prev.energyCurve, prevDurMs, curr.energyCurve, currDurMs),
+        asrLatencyMs: avgLat,
+      };
+    } else {
+      result.push({ ...curr });
+    }
+  }
+  return result;
+}
+
+/**
+ * Estimates cinema pre-buffer wait time in ms by combining remaining sentences, measured
+ * decodeAudioData cost, ASR/translation RTT, and active worker concurrency.
+ */
+export function estimateCinemaPrebufferEtaMs(params: {
+  targetCues: number;
+  bufferedCues: number;
+  measuredLatencyMs: number;
+  measuredDecodeMs: number;
+  concurrency: number;
+}): number {
+  const remaining = params.targetCues - params.bufferedCues;
+  if (remaining <= 0) return 0;
+  const lat = params.measuredLatencyMs > 0 ? params.measuredLatencyMs : 1150;
+  const dec = params.measuredDecodeMs > 0 ? params.measuredDecodeMs : 180;
+  const workers = Math.max(1, Math.round(params.concurrency || 1));
+  const waves = Math.ceil(remaining / workers);
+  const rawMs = waves * lat + remaining * dec + 350;
+  return Math.max(600, Math.min(18_000, Math.round(rawMs)));
 }
