@@ -16,6 +16,8 @@ import {
   Captions,
   Check,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Cloud,
   Copy,
   Cpu,
@@ -82,6 +84,7 @@ import {
   STREAMING_CHUNK_OPTIONS,
   STREAMING_OVERLAP_OPTIONS,
   computeSyncProfilePreview,
+  formatCompactSyncOffset,
   formatSyncOffsetLabel,
 } from '../lib/asrModels';
 import {
@@ -444,6 +447,25 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [syncOffsetMs, setSyncOffsetMs] = useState<number>(
     () => loadSubtitlePrefs().syncOffsetMs
   );
+  const [subtitleTimelineLocked, setSubtitleTimelineLocked] = useState<boolean>(
+    () => loadSubtitlePrefs().timelineLocked === true
+  );
+  const [subtitleTimelineActive, setSubtitleTimelineActive] = useState(false);
+  const [subtitleTimelineToast, setSubtitleTimelineToast] = useState<{
+    kind: 'locked' | 'unlocked' | 'reset';
+    id: number;
+  } | null>(null);
+  const timelineHoldDelayRef = useRef<number | null>(null);
+  const timelineHoldRepeatRef = useRef<number | null>(null);
+  const timelineReadoutHoldRef = useRef<number | null>(null);
+  const timelineReadoutHoldFiredRef = useRef(false);
+  const timelineReadoutLastTapRef = useRef(0);
+  const timelineLastLockToggleAtRef = useRef(0);
+  const timelineUnlockDownRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const timelineUnlockLastTapRef = useRef(0);
+  const timelineUnlockSingleTimerRef = useRef<number | null>(null);
+  const timelineActiveTimerRef = useRef<number | null>(null);
+  const timelineToastTimerRef = useRef<number | null>(null);
   const [animeCustomUrl, setAnimeCustomUrl] = useState<string>(
     () => loadSubtitlePrefs().animeCustomUrl
   );
@@ -3551,6 +3573,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       streamingOverlapMs,
       syncStrategy,
       syncOffsetMs,
+      timelineLocked: subtitleTimelineLocked,
       animeCustomUrl,
     });
   }, [
@@ -3573,8 +3596,116 @@ export const PlaybackPreviewPlayer = forwardRef<
     streamingOverlapMs,
     syncStrategy,
     syncOffsetMs,
+    subtitleTimelineLocked,
     animeCustomUrl,
   ]);
+
+  const stopTimelineHold = useCallback(() => {
+    if (timelineHoldDelayRef.current !== null) {
+      window.clearTimeout(timelineHoldDelayRef.current);
+      timelineHoldDelayRef.current = null;
+    }
+    if (timelineHoldRepeatRef.current !== null) {
+      window.clearInterval(timelineHoldRepeatRef.current);
+      timelineHoldRepeatRef.current = null;
+    }
+  }, []);
+
+  const stopTimelineReadoutHold = useCallback(() => {
+    if (timelineReadoutHoldRef.current !== null) {
+      window.clearTimeout(timelineReadoutHoldRef.current);
+      timelineReadoutHoldRef.current = null;
+    }
+  }, []);
+
+  const pulseTimelineActive = useCallback((durationMs = 1400) => {
+    setSubtitleTimelineActive(true);
+    if (timelineActiveTimerRef.current !== null) {
+      window.clearTimeout(timelineActiveTimerRef.current);
+    }
+    timelineActiveTimerRef.current = window.setTimeout(() => {
+      timelineActiveTimerRef.current = null;
+      setSubtitleTimelineActive(false);
+    }, durationMs);
+  }, []);
+
+  const showTimelineToast = useCallback(
+    (kind: 'locked' | 'unlocked' | 'reset', durationMs = 1350) => {
+      setSubtitleTimelineToast({ kind, id: Date.now() });
+      if (timelineToastTimerRef.current !== null) {
+        window.clearTimeout(timelineToastTimerRef.current);
+      }
+      timelineToastTimerRef.current = window.setTimeout(() => {
+        timelineToastTimerRef.current = null;
+        setSubtitleTimelineToast(null);
+      }, durationMs);
+    },
+    []
+  );
+
+  const stepSubtitleTimeline = useCallback(
+    (deltaMs: number) => {
+      setSyncOffsetMs((v) => Math.max(-2000, Math.min(2000, v + deltaMs)));
+      pulseTimelineActive(1400);
+    },
+    [pulseTimelineActive]
+  );
+
+  const startTimelineArrowHold = useCallback(
+    (deltaMs: number) => {
+      stopTimelineHold();
+      stepSubtitleTimeline(deltaMs);
+      timelineHoldDelayRef.current = window.setTimeout(() => {
+        timelineHoldDelayRef.current = null;
+        timelineHoldRepeatRef.current = window.setInterval(() => {
+          stepSubtitleTimeline(deltaMs);
+        }, 140);
+      }, 340);
+    },
+    [stepSubtitleTimeline, stopTimelineHold]
+  );
+
+  const lockSubtitleTimeline = useCallback(() => {
+    const now = performance.now();
+    if (now - timelineLastLockToggleAtRef.current < 160) return;
+    timelineLastLockToggleAtRef.current = now;
+    timelineReadoutLastTapRef.current = 0;
+    stopTimelineHold();
+    stopTimelineReadoutHold();
+    setSubtitleTimelineLocked(true);
+    setSubtitleTimelineActive(false);
+    showTimelineToast('locked', 1500);
+  }, [showTimelineToast, stopTimelineHold, stopTimelineReadoutHold]);
+
+  const unlockSubtitleTimeline = useCallback(() => {
+    const now = performance.now();
+    if (now - timelineLastLockToggleAtRef.current < 160) return;
+    timelineLastLockToggleAtRef.current = now;
+    timelineUnlockLastTapRef.current = 0;
+    if (timelineUnlockSingleTimerRef.current !== null) {
+      window.clearTimeout(timelineUnlockSingleTimerRef.current);
+      timelineUnlockSingleTimerRef.current = null;
+    }
+    setSubtitleTimelineLocked(false);
+    pulseTimelineActive(1600);
+    showTimelineToast('unlocked', 1200);
+  }, [pulseTimelineActive, showTimelineToast]);
+
+  useEffect(() => {
+    return () => {
+      stopTimelineHold();
+      stopTimelineReadoutHold();
+      if (timelineUnlockSingleTimerRef.current !== null) {
+        window.clearTimeout(timelineUnlockSingleTimerRef.current);
+      }
+      if (timelineActiveTimerRef.current !== null) {
+        window.clearTimeout(timelineActiveTimerRef.current);
+      }
+      if (timelineToastTimerRef.current !== null) {
+        window.clearTimeout(timelineToastTimerRef.current);
+      }
+    };
+  }, [stopTimelineHold, stopTimelineReadoutHold]);
 
   // Query native Android SDK version & offline local model status (all 5 engines)
   useEffect(() => {
@@ -6443,6 +6574,250 @@ export const PlaybackPreviewPlayer = forwardRef<
                       x2
                     </span>
                     <FastForward className="h-3.5 w-3.5 text-white animate-sf-speed-nudge shrink-0" />
+                  </div>
+                </div>
+              )}
+
+            {/* Inline top-center subtitle timeline stepper (visible when subtitles are on & unlocked) */}
+            {subtitleEnabled &&
+              !isFloating &&
+              !pendingMode &&
+              !errorMsg &&
+              !isPhoneOverlayActive &&
+              !isSystemPip &&
+              !isSpeedBoost2x &&
+              !isYtTransitioning &&
+              !subtitleTimelineLocked && (
+                <div
+                  data-testid="subtitle-timeline-stepper"
+                  data-no-yt-drag="true"
+                  className={`pointer-events-none absolute inset-x-0 z-[27] flex justify-center transition-all duration-200 ${
+                    isFullscreen && fullscreenKindRef.current === 'portrait_fs'
+                      ? 'top-[max(0.5rem,env(safe-area-inset-top))]'
+                      : 'top-2'
+                  } ${
+                    controlsVisible
+                      ? forceNativeExoFallback && useSingleNativeEngine
+                        ? 'pl-[96px] pr-[136px] sm:px-0'
+                        : 'pl-[46px] pr-[136px] sm:px-0'
+                      : 'px-2'
+                  }`}
+                >
+                  <div
+                    data-no-yt-drag="true"
+                    className={`pointer-events-auto inline-flex items-center h-8 rounded-full bg-black/48 border px-0.5 text-white/95 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] transition-all duration-200 ${
+                      subtitleTimelineActive
+                        ? 'opacity-100 border-sky-300/45 bg-black/62'
+                        : controlsVisible
+                          ? 'opacity-100 border-white/15'
+                          : 'opacity-70 hover:opacity-100 border-white/12'
+                    }`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      data-testid="subtitle-timeline-minus-btn"
+                      data-no-yt-drag="true"
+                      disabled={syncOffsetMs <= -2000}
+                      aria-label="字幕延后 0.2 秒"
+                      title="字幕延后 0.2s（长按连续调整）"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        if (syncOffsetMs <= -2000) return;
+                        startTimelineArrowHold(-200);
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        stopTimelineHold();
+                      }}
+                      onPointerLeave={stopTimelineHold}
+                      onPointerCancel={stopTimelineHold}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="h-7 w-7 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/18 active:scale-90 transition-all disabled:opacity-35 disabled:pointer-events-none"
+                    >
+                      <ChevronLeft className="h-4 w-4" />
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="subtitle-timeline-readout"
+                      data-no-yt-drag="true"
+                      aria-label={`字幕时间轴偏移 ${formatCompactSyncOffset(syncOffsetMs)}，双击锁定隐藏`}
+                      title="双击锁定隐藏 · 长按归零"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        timelineReadoutHoldFiredRef.current = false;
+                        stopTimelineReadoutHold();
+                        if (syncOffsetMsRef.current !== 0) {
+                          timelineReadoutHoldRef.current = window.setTimeout(() => {
+                            timelineReadoutHoldRef.current = null;
+                            timelineReadoutHoldFiredRef.current = true;
+                            timelineReadoutLastTapRef.current = 0;
+                            setSyncOffsetMs(0);
+                            pulseTimelineActive(1300);
+                            showTimelineToast('reset', 1100);
+                          }, 460);
+                        }
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        stopTimelineReadoutHold();
+                        if (timelineReadoutHoldFiredRef.current) {
+                          timelineReadoutHoldFiredRef.current = false;
+                          return;
+                        }
+                        const now = performance.now();
+                        if (now - timelineReadoutLastTapRef.current < 340) {
+                          lockSubtitleTimeline();
+                        } else {
+                          timelineReadoutLastTapRef.current = now;
+                          pulseTimelineActive(1400);
+                        }
+                      }}
+                      onPointerLeave={stopTimelineReadoutHold}
+                      onPointerCancel={stopTimelineReadoutHold}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        lockSubtitleTimeline();
+                      }}
+                      className={`h-7 min-w-[44px] px-1.5 inline-flex items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums select-none hover:bg-white/10 active:scale-95 transition-colors ${
+                        syncOffsetMs > 0
+                          ? 'text-sky-200'
+                          : syncOffsetMs < 0
+                            ? 'text-amber-200'
+                            : 'text-white/85'
+                      }`}
+                    >
+                      {formatCompactSyncOffset(syncOffsetMs)}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="subtitle-timeline-plus-btn"
+                      data-no-yt-drag="true"
+                      disabled={syncOffsetMs >= 2000}
+                      aria-label="字幕提前 0.2 秒"
+                      title="字幕提前 0.2s（长按连续调整）"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        if (syncOffsetMs >= 2000) return;
+                        startTimelineArrowHold(200);
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        stopTimelineHold();
+                      }}
+                      onPointerLeave={stopTimelineHold}
+                      onPointerCancel={stopTimelineHold}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
+                      className="h-7 w-7 inline-flex items-center justify-center rounded-full text-white/95 hover:bg-white/18 active:scale-90 transition-all disabled:opacity-35 disabled:pointer-events-none"
+                    >
+                      <ChevronRight className="h-4 w-4" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+            {/* Invisible top-center double-tap wake zone when subtitle timeline is locked */}
+            {subtitleEnabled &&
+              !isFloating &&
+              !pendingMode &&
+              !errorMsg &&
+              !isPhoneOverlayActive &&
+              !isSystemPip &&
+              !isSpeedBoost2x &&
+              !isYtTransitioning &&
+              subtitleTimelineLocked && (
+                <div
+                  data-testid="subtitle-timeline-unlock-zone"
+                  data-no-yt-drag="true"
+                  aria-label="双击显示字幕时间轴调整"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    timelineUnlockDownRef.current = {
+                      x: e.clientX,
+                      y: e.clientY,
+                      t: performance.now(),
+                    };
+                  }}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    const down = timelineUnlockDownRef.current;
+                    timelineUnlockDownRef.current = null;
+                    if (!down) return;
+                    const now = performance.now();
+                    const dist = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+                    if (dist >= 14 || now - down.t > 320) return;
+                    if (now - timelineUnlockLastTapRef.current < 340) {
+                      unlockSubtitleTimeline();
+                    } else {
+                      timelineUnlockLastTapRef.current = now;
+                      if (timelineUnlockSingleTimerRef.current !== null) {
+                        window.clearTimeout(timelineUnlockSingleTimerRef.current);
+                      }
+                      timelineUnlockSingleTimerRef.current = window.setTimeout(() => {
+                        timelineUnlockSingleTimerRef.current = null;
+                        toggleControlsVisibility();
+                      }, 260);
+                    }
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    unlockSubtitleTimeline();
+                  }}
+                  className={`absolute z-[27] bg-transparent touch-none cursor-default ${
+                    isFullscreen && fullscreenKindRef.current === 'portrait_fs'
+                      ? 'top-[max(0.25rem,env(safe-area-inset-top))] h-10'
+                      : 'top-1 h-10'
+                  } ${
+                    controlsVisible
+                      ? 'left-[52px] right-[140px] sm:left-1/2 sm:right-auto sm:w-[190px] sm:-translate-x-1/2'
+                      : 'left-1/2 w-[44%] max-w-[200px] -translate-x-1/2'
+                  }`}
+                />
+              )}
+
+            {/* Transient feedback pill when locking, unlocking, or resetting timeline */}
+            {subtitleTimelineToast &&
+              subtitleEnabled &&
+              !isFloating &&
+              !pendingMode &&
+              !errorMsg &&
+              !isPhoneOverlayActive &&
+              !isSystemPip && (
+                <div
+                  key={subtitleTimelineToast.id}
+                  data-testid="subtitle-timeline-toast"
+                  className={`pointer-events-none absolute inset-x-0 z-[28] flex justify-center ${
+                    isFullscreen && fullscreenKindRef.current === 'portrait_fs'
+                      ? subtitleTimelineToast.kind === 'locked'
+                        ? 'top-[max(0.5rem,env(safe-area-inset-top))]'
+                        : 'top-[max(3rem,calc(env(safe-area-inset-top)+2.5rem))]'
+                      : subtitleTimelineToast.kind === 'locked'
+                        ? 'top-2'
+                        : 'top-11'
+                  }`}
+                >
+                  <div className="animate-sf-seek-pop inline-flex items-center gap-1.5 h-7 rounded-full bg-black/68 border border-white/15 px-2.5 text-[11px] font-medium text-white/95 drop-shadow-[0_2px_8px_rgba(0,0,0,0.65)]">
+                    {subtitleTimelineToast.kind === 'locked' ? (
+                      <>
+                        <Lock className="h-3 w-3 text-amber-200 shrink-0" />
+                        <span>已锁定 · 双击此处显示</span>
+                      </>
+                    ) : subtitleTimelineToast.kind === 'unlocked' ? (
+                      <>
+                        <Unlock className="h-3 w-3 text-emerald-300 shrink-0" />
+                        <span>已解锁时间轴</span>
+                      </>
+                    ) : (
+                      <span>时间轴已归零</span>
+                    )}
                   </div>
                 </div>
               )}

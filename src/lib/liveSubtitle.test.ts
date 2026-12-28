@@ -323,18 +323,21 @@ describe('liveSubtitle utilities', () => {
       assert.equal(migrated.localModel, 'sensevoice');
       assert.equal(migrated.senseVoicePrecision, 'int8');
       assert.equal(migrated.tinyAsrDecodeMode, 'accurate');
+      assert.equal(migrated.timelineLocked, false);
 
-      // Explicit save & reload preserves TinyASR + FP32 + balanced decode mode
+      // Explicit save & reload preserves TinyASR + FP32 + balanced decode mode + timelineLocked
       saveSubtitlePrefs({
         ...migrated,
         localModel: 'tinyasr',
         senseVoicePrecision: 'fp32',
         tinyAsrDecodeMode: 'balanced',
+        timelineLocked: true,
       });
       const reloaded = loadSubtitlePrefs();
       assert.equal(reloaded.localModel, 'tinyasr');
       assert.equal(reloaded.senseVoicePrecision, 'fp32');
       assert.equal(reloaded.tinyAsrDecodeMode, 'balanced');
+      assert.equal(reloaded.timelineLocked, true);
 
       // Invalid values fall back safely (never allow fake fp32 on TinyASR etc.)
       store.set(

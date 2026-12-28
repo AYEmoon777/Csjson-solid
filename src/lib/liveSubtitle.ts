@@ -63,6 +63,7 @@ export interface SubtitlePrefs {
   streamingOverlapMs: number;
   syncStrategy: AsrSyncStrategy;
   syncOffsetMs: number;
+  timelineLocked?: boolean;
   animeCustomUrl: string;
 }
 
@@ -113,6 +114,7 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
     streamingOverlapMs: 320,
     syncStrategy: 'auto',
     syncOffsetMs: 0,
+    timelineLocked: false,
     animeCustomUrl: '',
   };
   try {
@@ -156,6 +158,7 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
     const streamingOverlapMs = clampStreamingOverlapMs(parsed.streamingOverlapMs);
     const syncStrategy: AsrSyncStrategy = normalizeSyncStrategy(parsed.syncStrategy);
     const syncOffsetMs = clampSyncOffsetMs(parsed.syncOffsetMs);
+    const timelineLocked = typeof parsed.timelineLocked === 'boolean' ? parsed.timelineLocked : false;
     const animeCustomUrl =
       typeof parsed.animeCustomUrl === 'string' ? parsed.animeCustomUrl.trim() : '';
     return {
@@ -177,6 +180,7 @@ export function loadSubtitlePrefs(): SubtitlePrefs {
       streamingOverlapMs,
       syncStrategy,
       syncOffsetMs,
+      timelineLocked,
       animeCustomUrl,
     };
   } catch {

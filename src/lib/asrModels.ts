@@ -426,3 +426,10 @@ export function formatSyncOffsetLabel(offsetMs: number): string {
   const sec = (clamped / 1000).toFixed(1);
   return clamped > 0 ? `+${sec}s (提前)` : `${sec}s (延后)`;
 }
+
+export function formatCompactSyncOffset(offsetMs: number): string {
+  const clamped = clampSyncOffsetMs(offsetMs);
+  if (clamped === 0) return '0.0s';
+  const sec = (clamped / 1000).toFixed(1);
+  return clamped > 0 ? `+${sec}s` : `${sec}s`;
+}

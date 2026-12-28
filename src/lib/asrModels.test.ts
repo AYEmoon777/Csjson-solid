@@ -12,6 +12,7 @@ import {
   clampStreamingOverlapMs,
   clampSyncOffsetMs,
   computeSyncProfilePreview,
+  formatCompactSyncOffset,
   formatSyncOffsetLabel,
   normalizeAsrLanguage,
   normalizeLocalModel,
@@ -79,6 +80,12 @@ test('normalizers and clamps sanitize invalid inputs cleanly', () => {
   assert.equal(formatSyncOffsetLabel(0), '0.0s (默认)');
   assert.equal(formatSyncOffsetLabel(400), '+0.4s (提前)');
   assert.equal(formatSyncOffsetLabel(-600), '-0.6s (延后)');
+
+  assert.equal(formatCompactSyncOffset(0), '0.0s');
+  assert.equal(formatCompactSyncOffset(400), '+0.4s');
+  assert.equal(formatCompactSyncOffset(-600), '-0.6s');
+  assert.equal(formatCompactSyncOffset(5000), '+2.0s');
+  assert.equal(formatCompactSyncOffset(-5000), '-2.0s');
 });
 
 test('computeSyncProfilePreview scales look-ahead lead monotonically by model & precision', () => {
