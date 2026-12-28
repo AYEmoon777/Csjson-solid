@@ -1,4 +1,4 @@
-import { createMemo, createRenderEffect, createRoot, createSignal, flush } from 'solid-js';
+import { createRenderEffect, createRoot, createSignal, flush } from 'solid-js';
 import { formatSyncOffsetLabel } from '../lib/asrModels';
 
 export interface SolidSyncTelemetryInput {
@@ -18,7 +18,7 @@ export interface SolidSyncTelemetryStore {
 /**
  * Fine-grained SolidJS 2.0 reactive island for live ASR sync telemetry
  * (`预读 X.Xs · 微调 ... · ASR XXXms · RTF 0.XX`), updating a single text node
- * directly via SolidJS signals, `createMemo`, and two-phase `createRenderEffect`.
+ * directly via SolidJS signals and two-phase `createRenderEffect`.
  */
 export function createSolidSyncTelemetryStore(
   initial: SolidSyncTelemetryInput = {
@@ -37,7 +37,7 @@ export function createSolidSyncTelemetryStore(
     const [measuredAsrMs, setMeasuredAsrMs] = createSignal(initial.measuredAsrMs);
     const [measuredRtf, setMeasuredRtf] = createSignal(initial.measuredRtf);
 
-    const formatted = createMemo(() => {
+    const formatted = () => {
       const leadSec = (Math.max(0, leadMs()) / 1000).toFixed(1);
       const offset = syncOffsetMs();
       const asrMs = measuredAsrMs();
@@ -53,7 +53,7 @@ export function createSolidSyncTelemetryStore(
         parts.push(`RTF ${rtf.toFixed(2)}`);
       }
       return parts.join(' · ');
-    });
+    };
 
     return {
       setLeadMs,

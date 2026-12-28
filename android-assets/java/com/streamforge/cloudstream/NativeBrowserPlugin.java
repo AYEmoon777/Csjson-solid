@@ -4249,11 +4249,14 @@ public class NativeBrowserPlugin extends Plugin {
                         ret.put("error", res.optString("error", ""));
                     }
                     call.resolve(ret);
-                } catch (Exception e) {
+                } catch (Throwable e) {
                     JSObject ret = new JSObject();
                     ret.put("ja", "");
                     ret.put("zh", "");
-                    ret.put("error", "识别失败：" + (e.getMessage() != null ? e.getMessage() : "未知错误"));
+                    String msg = e instanceof OutOfMemoryError
+                            ? "内存不足，建议切换 INT8 或免费云端识别"
+                            : (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+                    ret.put("error", "识别失败：" + msg);
                     call.resolve(ret);
                 }
             }

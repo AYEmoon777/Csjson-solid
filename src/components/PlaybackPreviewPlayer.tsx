@@ -28,6 +28,7 @@ import {
   Maximize2,
   Minimize2,
   Music2,
+  Palette,
   Pause,
   Play,
   Rewind,
@@ -92,6 +93,22 @@ import {
   type SolidSyncTelemetryStore,
 } from '../solid/telemetryStripIsland';
 import { SolidSubtitleOverlayHost, SolidSyncTelemetryHost } from '../solid/SolidIsland';
+import { SubtitleStylePanel } from './SubtitleStylePanel';
+import {
+  loadSavedSubtitleTemplates,
+  loadSubtitleStyle,
+  saveSavedSubtitleTemplates,
+  saveSubtitleStyle,
+  type SubtitleStyleConfig,
+  type SubtitleStyleTemplate,
+} from '../lib/subtitleStyle';
+import {
+  ensureFontLoadedById,
+  getDownloadedOnlineFontIds,
+  listCustomImportedFonts,
+  resolveFontFamilyCss,
+  type CustomImportedFontRecord,
+} from '../lib/subtitleFonts';
 import {
   controlNativeFloatingPip,
   getNativeOverlayStatus,
@@ -362,6 +379,17 @@ export const PlaybackPreviewPlayer = forwardRef<
   // Real-time Japanese -> Chinese dual subtitle state
   const [subtitleEnabled, setSubtitleEnabled] = useState(false);
   const [showSubtitlePanel, setShowSubtitlePanel] = useState(false);
+  const [subtitlePanelTab, setSubtitlePanelTab] = useState<'translate' | 'style'>('translate');
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyleConfig>(() =>
+    loadSubtitleStyle()
+  );
+  const [customSubtitleFonts, setCustomSubtitleFonts] = useState<CustomImportedFontRecord[]>([]);
+  const [downloadedOnlineFontIds, setDownloadedOnlineFontIds] = useState<string[]>(() =>
+    getDownloadedOnlineFontIds()
+  );
+  const [savedSubtitleTemplates, setSavedSubtitleTemplates] = useState<SubtitleStyleTemplate[]>(
+    () => loadSavedSubtitleTemplates()
+  );
   const [subtitleMode, setSubtitleMode] = useState<SubtitleDisplayMode>(
     () => loadSubtitlePrefs().mode
   );
@@ -2493,11 +2521,18 @@ export const PlaybackPreviewPlayer = forwardRef<
           isAudioOnly: segType === 'audio',
         };
         const cache = hlsSegmentCacheRef.current;
-        if (!cache.some((item) => item.key === seg.key)) {
+        const MAX_SINGLE_SEG_BYTES = 6 * 1024 * 1024;
+        const MAX_TOTAL_CACHE_BYTES = 10 * 1024 * 1024;
+        if (seg.bytes.byteLength <= MAX_SINGLE_SEG_BYTES && !cache.some((item) => item.key === seg.key)) {
           cache.push(seg);
-          // Cap rolling in-memory cache at 6 recent segments (~6-12MB max) to keep RAM cool
-          if (cache.length > 6) {
-            cache.splice(0, cache.length - 6);
+          // Cap rolling in-memory cache by both count (<=6) and total byte budget (<=10MB)
+          while (cache.length > 6) {
+            cache.shift();
+          }
+          let totalBytes = cache.reduce((sum, item) => sum + item.bytes.byteLength, 0);
+          while (cache.length > 1 && totalBytes > MAX_TOTAL_CACHE_BYTES) {
+            const removed = cache.shift();
+            if (removed) totalBytes -= removed.bytes.byteLength;
           }
         }
         webSubtitleTapRef.current?.ingestMediaSegment(seg);
@@ -3704,6 +3739,52 @@ export const PlaybackPreviewPlayer = forwardRef<
     solidSubtitleStoreRef.current?.setVisible(subtitleVisible);
   }, [subtitleVisible]);
 
+  // Persist subtitle style, load imported/downloaded fonts once, and sync into SolidJS overlay island
+  useEffect(() => {
+    saveSubtitleStyle(subtitleStyle);
+    const familyCss = resolveFontFamilyCss(subtitleStyle.fontFamilyId, customSubtitleFonts);
+    solidSubtitleStoreRef.current?.setStyleConfig(subtitleStyle, familyCss);
+  }, [subtitleStyle, customSubtitleFonts]);
+
+  useEffect(() => {
+    saveSavedSubtitleTemplates(savedSubtitleTemplates);
+  }, [savedSubtitleTemplates]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void listCustomImportedFonts().then((fonts) => {
+      if (cancelled) return;
+      setCustomSubtitleFonts(fonts);
+      void ensureFontLoadedById(subtitleStyle.fontFamilyId, fonts);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // Run once on mount to hydrate saved custom/online fonts lazily without blocking first paint
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const store = solidSubtitleStoreRef.current;
+    if (!store) return;
+    store.setOnPositionCommit((posXPercent, posYPercent) => {
+      setSubtitleStyle((prev) =>
+        prev.posXPercent === posXPercent && prev.posYPercent === posYPercent
+          ? prev
+          : { ...prev, posXPercent, posYPercent }
+      );
+    });
+    return () => {
+      store.setOnPositionCommit(null);
+    };
+  }, []);
+
+  useEffect(() => {
+    solidSubtitleStoreRef.current?.setPreviewMode(
+      showSubtitlePanel && subtitlePanelTab === 'style'
+    );
+  }, [showSubtitlePanel, subtitlePanelTab]);
+
   // Web <video> real-time Japanese -> Chinese subtitle audio tap with VOD Look-Ahead Sync & 60fps SolidJS Karaoke
   useEffect(() => {
     if (useSingleNativeEngine || isPhoneOverlayActive || !subtitleEnabled) {
@@ -3788,7 +3869,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         asrLanguage,
         asrUseItn,
         asrThreads,
-        syncOffsetMs,
+        syncOffsetMs: syncOffsetMsRef.current,
         proxyMediaUrl,
         attachShadowMedia: (shadowVideo) => {
           if (isHlsJsStream) {
@@ -3805,9 +3886,17 @@ export const PlaybackPreviewPlayer = forwardRef<
             shadowHls.loadSource(src);
             shadowHls.attachMedia(shadowVideo);
             return () => {
-              shadowHls.destroy();
-              shadowVideo.removeAttribute('src');
-              shadowVideo.load();
+              try {
+                shadowHls.destroy();
+              } catch {
+                // ignore partial teardown errors
+              }
+              try {
+                shadowVideo.removeAttribute('src');
+                shadowVideo.load();
+              } catch {
+                // ignore
+              }
             };
           }
           shadowVideo.src = localMp4ProxyUrlRef.current || proxyMediaUrl || src;
@@ -3867,7 +3956,6 @@ export const PlaybackPreviewPlayer = forwardRef<
     asrLanguage,
     asrUseItn,
     asrThreads,
-    syncOffsetMs,
     cloudBackendVersion,
     nativeFloatingPipAvailable,
     displayStreamUrl,
@@ -3877,6 +3965,56 @@ export const PlaybackPreviewPlayer = forwardRef<
     requestHeaders,
     useProxy,
   ]);
+
+  // Apply lip-sync offset changes live without tearing down AudioContext or re-decoding segments
+  useEffect(() => {
+    webSubtitleTapRef.current?.setSyncOffsetMs?.(syncOffsetMs);
+  }, [syncOffsetMs]);
+
+  // Keep SolidJS telemetry island updated outside React's render phase
+  useEffect(() => {
+    if (!showSubtitlePanel) return;
+    const activeSyncProfile = computeSyncProfilePreview({
+      model: subtitleLocalModel,
+      svPrecision: senseVoicePrecision,
+      tinyDecodeMode: tinyAsrDecodeMode,
+      openAsrQuant,
+      syncStrategy,
+      streamingChunkMs,
+      measuredRtf: subtitleMeasuredRtf,
+    });
+    solidTelemetryStoreRef.current?.update({
+      leadMs: subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : activeSyncProfile.baseLeadMs,
+      syncOffsetMs,
+      measuredAsrMs: subtitleMeasuredAsrMs,
+      measuredRtf: subtitleMeasuredRtf,
+    });
+  }, [
+    showSubtitlePanel,
+    subtitleSyncLeadMs,
+    syncOffsetMs,
+    subtitleMeasuredAsrMs,
+    subtitleMeasuredRtf,
+    subtitleLocalModel,
+    senseVoicePrecision,
+    tinyAsrDecodeMode,
+    openAsrQuant,
+    syncStrategy,
+    streamingChunkMs,
+  ]);
+
+  // Allow dismissing the live translation overlay with Escape
+  useEffect(() => {
+    if (!showSubtitlePanel) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setShowSubtitlePanel(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showSubtitlePanel]);
 
   // Cancel any in-flight warm-up and exit system PiP cleanly on unmount
   useEffect(() => {
@@ -4003,7 +4141,17 @@ export const PlaybackPreviewPlayer = forwardRef<
   }
 
   function handleCycleSubtitleFontSize() {
-    setSubtitleFontSize((cur) => (cur === 'sm' ? 'md' : cur === 'md' ? 'lg' : 'sm'));
+    setSubtitleFontSize((cur) => {
+      const next = cur === 'sm' ? 'md' : cur === 'md' ? 'lg' : 'sm';
+      const zhPx = next === 'sm' ? 14 : next === 'lg' ? 21 : 17;
+      const jaPx = next === 'sm' ? 11 : next === 'lg' ? 15 : 12;
+      setSubtitleStyle((prev) => ({
+        ...prev,
+        zhFontSizePx: zhPx,
+        jaFontSizePx: jaPx,
+      }));
+      return next;
+    });
   }
 
   function handleOneTapFreeCloud() {
@@ -6726,13 +6874,19 @@ export const PlaybackPreviewPlayer = forwardRef<
                       }}
                       aria-label="实时翻译设置"
                       title={subtitleEnabled ? '打开实时翻译设置' : '开启实时翻译'}
-                      className={`h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
+                      className={`relative h-8 w-8 inline-flex items-center justify-center rounded-full active:scale-95 transition-all drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)] ${
                         subtitleEnabled
-                          ? 'text-emerald-300 bg-white/15'
+                          ? 'text-emerald-300 bg-white/15 ring-1 ring-emerald-400/35'
                           : 'text-white/95 hover:bg-white/15'
                       }`}
                     >
                       <Captions className="h-4 w-4" />
+                      {subtitleEnabled && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
+                        />
+                      )}
                     </button>
                     <button
                       type="button"
@@ -7275,9 +7429,9 @@ export const PlaybackPreviewPlayer = forwardRef<
               active={
                 !isSpeedBoost2x &&
                 !useSingleNativeEngine &&
-                subtitleEnabled &&
                 !isPhoneOverlayActive &&
-                !isSystemPip
+                !isSystemPip &&
+                (subtitleEnabled || (showSubtitlePanel && subtitlePanelTab === 'style'))
               }
             />
 
@@ -7461,24 +7615,18 @@ export const PlaybackPreviewPlayer = forwardRef<
             streamingChunkMs,
             measuredRtf: subtitleMeasuredRtf,
           });
-          solidTelemetryStoreRef.current?.update({
-            leadMs: subtitleSyncLeadMs > 0 ? subtitleSyncLeadMs : activeSyncProfile.baseLeadMs,
-            syncOffsetMs,
-            measuredAsrMs: subtitleMeasuredAsrMs,
-            measuredRtf: subtitleMeasuredRtf,
-          });
 
           return createPortal(
             <div
               data-testid="live-subtitle-overlay-root"
-              className="fixed inset-0 z-[110] flex items-start justify-center px-3 pt-14 sm:pt-16 pb-6"
+              className="fixed inset-0 z-[110] flex items-start justify-center px-3 pt-14 sm:pt-16 pb-[max(1.25rem,env(safe-area-inset-bottom))]"
               onClick={() => setShowSubtitlePanel(false)}
             >
               <div className="absolute inset-0 bg-black/60" />
               <div
                 data-testid="live-subtitle-toolbar"
                 onClick={(e) => e.stopPropagation()}
-                className="relative w-full max-w-lg max-h-[76vh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.97] backdrop-blur-md border border-white/15 shadow-2xl px-3 py-2.5 space-y-2 select-none text-white"
+                className="relative w-full max-w-lg max-h-[78dvh] overflow-y-auto overscroll-contain rounded-2xl bg-slate-950/[0.96] backdrop-blur-sm border border-white/15 shadow-2xl px-3.5 py-2.5 space-y-2.5 select-none text-white"
               >
                 {/* Overlay Header: title + Material 3 native sheet trigger + translation ON/OFF switch + close button */}
                 <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-white/10">
@@ -7523,6 +7671,52 @@ export const PlaybackPreviewPlayer = forwardRef<
                     </button>
                   </div>
                 </div>
+
+                {/* Primary 2-Tab Switcher: Translation Engine vs Subtitle Style */}
+                <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-900/90 border border-white/10 p-0.5">
+                  <button
+                    type="button"
+                    data-testid="subtitle-panel-tab-translate"
+                    onClick={() => setSubtitlePanelTab('translate')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition-colors ${
+                      subtitlePanelTab === 'translate'
+                        ? 'bg-emerald-500/25 text-emerald-100 shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Captions className="h-3.5 w-3.5 shrink-0" />
+                    <span>翻译与识别</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="subtitle-panel-tab-style"
+                    onClick={() => setSubtitlePanelTab('style')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md py-1 text-[11px] font-medium transition-colors ${
+                      subtitlePanelTab === 'style'
+                        ? 'bg-sky-500/25 text-sky-100 shadow-sm'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Palette className="h-3.5 w-3.5 shrink-0" />
+                    <span>字幕样式与字体</span>
+                  </button>
+                </div>
+
+                {subtitlePanelTab === 'style' ? (
+                  <SubtitleStylePanel
+                    style={subtitleStyle}
+                    mode={subtitleMode}
+                    karaokeEnabled={subtitleKaraokeEnabled}
+                    customFonts={customSubtitleFonts}
+                    downloadedOnlineFontIds={downloadedOnlineFontIds}
+                    savedTemplates={savedSubtitleTemplates}
+                    onChange={setSubtitleStyle}
+                    onCustomFontsChange={setCustomSubtitleFonts}
+                    onDownloadedOnlineIdsChange={setDownloadedOnlineFontIds}
+                    onSavedTemplatesChange={setSavedSubtitleTemplates}
+                  />
+                ) : (
+                  <div className="space-y-2.5">
               {/* Row 1: Live engine badge + OS auto-adapt readout + 1-tap Cloud Settings + transcript history */}
               <div className="space-y-1">
                 <div className="flex items-center justify-between gap-1.5 min-w-0">
@@ -7598,7 +7792,7 @@ export const PlaybackPreviewPlayer = forwardRef<
               </div>
 
               {/* Row 2: Engine selector (Auto / Local / Cloud) + Display mode + Font size */}
-              <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div
                   className="inline-flex items-center rounded-md bg-slate-800/90 border border-white/10 p-0.5"
                   role="group"
@@ -7627,7 +7821,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                             setConfirmDeleteTarget(null);
                           }
                         }}
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                        className={`inline-flex items-center gap-1 min-h-[24px] px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
                           active
                             ? val === 'cloud'
                               ? 'bg-sky-500/25 text-sky-200'
@@ -7644,7 +7838,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                   })}
                 </div>
 
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                   <button
                     type="button"
                     data-testid="subtitle-sync-toggle-btn"
@@ -7654,7 +7848,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         ? `智能音画同步已开启（后台静默预读 ${(subtitleSyncLeadMs / 1000).toFixed(1)}s${subtitleMeasuredLatencyMs > 0 ? ` · 实测延迟 ${subtitleMeasuredLatencyMs}ms` : ''}）`
                         : '开启智能音画同步（后台静默预读，让云端/本地字幕与语音精准对齐）'
                     }
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1 min-h-[24px] px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
                       subtitleSyncEnabled
                         ? 'bg-amber-500/15 border-amber-400/35 text-amber-200 hover:bg-amber-500/25'
                         : 'bg-slate-800/90 border-white/10 text-slate-400 hover:text-white'
@@ -7673,7 +7867,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         ? 'KTV 逐字跟读高亮已开启（日语原字幕随语音节拍同步变色）'
                         : '开启日语原字幕 KTV 卡拉OK逐字跟读特效'
                     }
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
+                    className={`inline-flex items-center gap-1 min-h-[24px] px-2 py-0.5 rounded-md border text-[10px] font-medium transition-colors ${
                       subtitleKaraokeEnabled
                         ? 'bg-yellow-500/20 border-yellow-400/40 text-yellow-200 hover:bg-yellow-500/30'
                         : 'bg-slate-800/90 border-white/10 text-slate-400 hover:text-white'
@@ -7699,7 +7893,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                         key={val}
                         type="button"
                         onClick={() => setSubtitleMode(val)}
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                        className={`min-h-[24px] px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
                           subtitleMode === val
                             ? 'bg-emerald-500/25 text-emerald-200'
                             : 'text-slate-400 hover:text-white'
@@ -7714,7 +7908,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                     type="button"
                     onClick={handleCycleSubtitleFontSize}
                     title="切换字幕字号（小 / 中 / 大）"
-                    className="px-1.5 py-0.5 rounded-md bg-slate-800/90 border border-white/10 text-[10px] text-slate-300 hover:text-white transition-colors"
+                    className="min-h-[24px] px-2 py-0.5 rounded-md bg-slate-800/90 border border-white/10 text-[10px] text-slate-300 hover:text-white transition-colors"
                   >
                     {subtitleFontSize === 'sm' ? '小字' : subtitleFontSize === 'lg' ? '大字' : '中字'}
                   </button>
@@ -8726,6 +8920,8 @@ export const PlaybackPreviewPlayer = forwardRef<
                   )}
                 </div>
               )}
+                  </div>
+                )}
               </div>
             </div>,
             document.body

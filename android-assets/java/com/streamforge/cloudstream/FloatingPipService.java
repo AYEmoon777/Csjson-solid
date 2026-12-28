@@ -896,6 +896,9 @@ public class FloatingPipService extends Service {
     private ExoPlayer shadowSubtitlePlayer;
     private String lastPlayUrl = "";
     private boolean lastPlayIsHls = false;
+    private String shadowFailedUrl = "";
+    private int shadowFailureCount = 0;
+    private long shadowRetryAfterMs = 0L;
     private volatile long seekGuardTargetMs = -1L;
     private volatile long seekGuardUntilMs = 0L;
     private volatile boolean currentUseProxy = true;
@@ -5239,7 +5242,7 @@ public class FloatingPipService extends Service {
                 } else if (sSubtitleJa.isEmpty() && sSubtitleZh.isEmpty()) {
                     renderNativeSubtitleOverlay();
                 }
-                if (sSubtitleEnabled) {
+                if (sSubtitleEnabled && !isLookAheadShadowBlocked()) {
                     syncShadowLookAheadState(false);
                 }
             }
@@ -5357,15 +5360,48 @@ public class FloatingPipService extends Service {
         sSubtitleKaraokeProgress = 0f;
     }
 
+    private void resetShadowFailureState() {
+        shadowFailedUrl = "";
+        shadowFailureCount = 0;
+        shadowRetryAfterMs = 0L;
+    }
+
+    private void recordShadowFailure() {
+        String url = lastPlayUrl != null ? lastPlayUrl : "";
+        if (!url.equals(shadowFailedUrl)) {
+            shadowFailedUrl = url;
+            shadowFailureCount = 1;
+        } else {
+            shadowFailureCount++;
+        }
+        // Back off aggressively and cap retries so a failing stream never enters a respawn loop
+        long backoffMs = shadowFailureCount == 1 ? 8000L : (shadowFailureCount == 2 ? 25000L : Long.MAX_VALUE / 4L);
+        shadowRetryAfterMs = backoffMs >= Long.MAX_VALUE / 4L
+                ? Long.MAX_VALUE
+                : (System.currentTimeMillis() + backoffMs);
+    }
+
+    private boolean isLookAheadShadowBlocked() {
+        String url = lastPlayUrl != null ? lastPlayUrl : "";
+        if (url.isEmpty() || !url.equals(shadowFailedUrl)) {
+            return false;
+        }
+        if (shadowFailureCount >= 3) {
+            return true;
+        }
+        return System.currentTimeMillis() < shadowRetryAfterMs;
+    }
+
     private boolean canUseLookAheadSync() {
         if (!sRunning || !sSubtitleEnabled || !sSubtitleSyncEnabled) return false;
         if (exoPlayer == null || subtitleEngine == null || lastPlayUrl == null || lastPlayUrl.isEmpty()) return false;
         if (!subtitleEngine.isChunkedEngineActive()) return false;
+        if (isLookAheadShadowBlocked()) return false;
         try {
             if (exoPlayer.isCurrentMediaItemLive()) return false;
             long dur = exoPlayer.getDuration();
             return dur != C.TIME_UNSET && dur > 15000L;
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -5439,19 +5475,32 @@ public class FloatingPipService extends Service {
                     .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
                     .build();
 
+            DefaultLoadControl shadowLoadControl = new DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(
+                            4000,   // minBufferMs
+                            10000,  // maxBufferMs (keep shadow player lean so two players never OOM)
+                            800,    // bufferForPlaybackMs
+                            1200    // bufferForPlaybackAfterRebufferMs
+                    )
+                    .setTargetBufferBytes(4 * 1024 * 1024)
+                    .setPrioritizeTimeOverSizeThresholds(false)
+                    .build();
+
             final ExoPlayer shadow = new ExoPlayer.Builder(this, shadowFactory)
                     .setTrackSelector(trackSelector)
+                    .setLoadControl(shadowLoadControl)
                     .setAudioAttributes(audioAttrs, false)
                     .build();
             shadow.setVolume(0f);
             shadow.addListener(new Player.Listener() {
                 @Override
                 public void onPlayerError(PlaybackException error) {
-                    // Fail-safe: silently fall back to direct audio tap so playback is never affected
+                    // Fail-safe: record backoff and fall back to direct audio tap so playback is never affected
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
                             if (shadowSubtitlePlayer == shadow) {
+                                recordShadowFailure();
                                 releaseShadowSubtitlePlayer();
                                 if (subtitleEngine != null) {
                                     subtitleEngine.setLookAheadActive(false);
@@ -5467,7 +5516,7 @@ public class FloatingPipService extends Service {
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(10000)
                     .setReadTimeoutMs(18000);
-            DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(2);
+            DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(1);
 
             MediaSource mediaSource;
             if (lastPlayIsHls) {
@@ -5500,7 +5549,8 @@ public class FloatingPipService extends Service {
             }
             shadow.setPlayWhenReady(true);
             shadow.prepare();
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
+            recordShadowFailure();
             releaseShadowSubtitlePlayer();
             if (subtitleEngine != null) {
                 subtitleEngine.setLookAheadActive(false);
@@ -5927,6 +5977,7 @@ public class FloatingPipService extends Service {
             }
             exoPlayer = null;
         }
+        resetShadowFailureState();
         sPlaying = false;
         sBuffering = false;
         seekGuardTargetMs = -1L;

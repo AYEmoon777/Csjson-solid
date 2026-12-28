@@ -770,6 +770,7 @@ export interface WebSubtitleTapController {
   reset: () => void;
   skipSyncWait: () => void;
   ingestMediaSegment: (seg: IngestedMediaSegment) => void;
+  setSyncOffsetMs?: (offsetMs: number) => void;
 }
 
 /**
@@ -865,12 +866,42 @@ const DIRECT_FREE_CLOUD_TIERS = [
 
 const directTierCooldownUntil = [0, 0, 0];
 
-async function translateJaToZhDirect(jaText: string): Promise<string> {
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  options?: { useProxyAware?: boolean; activeControllers?: Set<AbortController> }
+): Promise<Response> {
+  const controller = new AbortController();
+  const activeSet = options?.activeControllers;
+  activeSet?.add(controller);
+  const timer = window.setTimeout(() => {
+    controller.abort();
+  }, Math.max(1500, timeoutMs));
+  try {
+    const reqInit: RequestInit = { ...init, signal: controller.signal };
+    if (options?.useProxyAware) {
+      return await proxyAwareFetch(url, reqInit, true);
+    }
+    return await fetch(url, reqInit);
+  } finally {
+    window.clearTimeout(timer);
+    activeSet?.delete(controller);
+  }
+}
+
+async function translateJaToZhDirect(
+  jaText: string,
+  activeControllers?: Set<AbortController>
+): Promise<string> {
   const cleaned = jaText.trim();
   if (!cleaned) return '';
   try {
     const gtxUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=ja&tl=zh-CN&dt=t&q=${encodeURIComponent(cleaned)}`;
-    const r = await proxyAwareFetch(gtxUrl, { method: 'GET' }, true);
+    const r = await fetchWithTimeout(gtxUrl, { method: 'GET' }, 7000, {
+      useProxyAware: true,
+      activeControllers,
+    });
     if (r.ok) {
       const data = (await r.json().catch(() => null)) as unknown;
       if (Array.isArray(data) && Array.isArray(data[0])) {
@@ -886,7 +917,10 @@ async function translateJaToZhDirect(jaText: string): Promise<string> {
   }
   try {
     const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(cleaned)}&langpair=ja|zh-CN`;
-    const r = await proxyAwareFetch(mmUrl, { method: 'GET' }, true);
+    const r = await fetchWithTimeout(mmUrl, { method: 'GET' }, 7000, {
+      useProxyAware: true,
+      activeControllers,
+    });
     if (r.ok) {
       const data = (await r.json().catch(() => null)) as { responseData?: { translatedText?: string } } | null;
       const norm = normalizeSubtitleLine(data?.responseData?.translatedText || '');
@@ -898,7 +932,11 @@ async function translateJaToZhDirect(jaText: string): Promise<string> {
   return '';
 }
 
-async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
+async function transcribeWavDirectFreeCloud(
+  wavBytes: Uint8Array,
+  activeControllers?: Set<AbortController>,
+  isStopped?: () => boolean
+): Promise<{
   ja: string;
   zh: string;
   engine: string;
@@ -908,6 +946,9 @@ async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
   let sawQuota = false;
 
   for (let i = 0; i < DIRECT_FREE_CLOUD_TIERS.length; i++) {
+    if (isStopped?.()) {
+      return { ja: '', zh: '', engine: '' };
+    }
     const tier = DIRECT_FREE_CLOUD_TIERS[i];
     if (now < directTierCooldownUntil[i]) {
       if (directTierCooldownUntil[i] - now > 60_000) sawQuota = true;
@@ -918,10 +959,12 @@ async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
       const wavCopy = new Uint8Array(wavBytes.byteLength);
       wavCopy.set(wavBytes);
       form.append('files', new Blob([wavCopy], { type: 'audio/wav' }), 'chunk.wav');
-      const uploadResp = await fetch(`${tier.host}/gradio_api/upload`, {
-        method: 'POST',
-        body: form,
-      });
+      const uploadResp = await fetchWithTimeout(
+        `${tier.host}/gradio_api/upload`,
+        { method: 'POST', body: form },
+        12_000,
+        { activeControllers }
+      );
       if (uploadResp.status === 429) {
         sawQuota = true;
         directTierCooldownUntil[i] = Date.now() + 10 * 60_000;
@@ -938,21 +981,26 @@ async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
         continue;
       }
 
-      const callResp = await fetch(`${tier.host}/gradio_api/call/${tier.endpoint}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          data: [
-            {
-              path: remotePath,
-              orig_name: 'chunk.wav',
-              mime_type: 'audio/wav',
-              meta: { _type: 'gradio.FileData' },
-            },
-            tier.isWhisper ? 'transcribe' : 'ja',
-          ],
-        }),
-      });
+      const callResp = await fetchWithTimeout(
+        `${tier.host}/gradio_api/call/${tier.endpoint}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            data: [
+              {
+                path: remotePath,
+                orig_name: 'chunk.wav',
+                mime_type: 'audio/wav',
+                meta: { _type: 'gradio.FileData' },
+              },
+              tier.isWhisper ? 'transcribe' : 'ja',
+            ],
+          }),
+        },
+        12_000,
+        { activeControllers }
+      );
       if (callResp.status === 429) {
         sawQuota = true;
         directTierCooldownUntil[i] = Date.now() + 10 * 60_000;
@@ -969,10 +1017,12 @@ async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
         continue;
       }
 
-      const sseResp = await fetch(`${tier.host}/gradio_api/call/${tier.endpoint}/${eventId}`, {
-        method: 'GET',
-        headers: { Accept: 'text/event-stream' },
-      });
+      const sseResp = await fetchWithTimeout(
+        `${tier.host}/gradio_api/call/${tier.endpoint}/${eventId}`,
+        { method: 'GET', headers: { Accept: 'text/event-stream' } },
+        18_000,
+        { activeControllers }
+      );
       if (sseResp.status === 429) {
         sawQuota = true;
         directTierCooldownUntil[i] = Date.now() + 10 * 60_000;
@@ -1011,7 +1061,9 @@ async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
       }
       if (completed) {
         const cleanJa = cleanCloudSubtitleJapanese(rawText);
-        const zh = cleanJa ? await translateJaToZhDirect(cleanJa) : '';
+        const zh = cleanJa && !isStopped?.()
+          ? await translateJaToZhDirect(cleanJa, activeControllers)
+          : '';
         return { ja: cleanJa, zh, engine: tier.label };
       }
       if (hitQuotaErr) {
@@ -1021,6 +1073,9 @@ async function transcribeWavDirectFreeCloud(wavBytes: Uint8Array): Promise<{
         directTierCooldownUntil[i] = Date.now() + 45_000;
       }
     } catch {
+      if (isStopped?.()) {
+        return { ja: '', zh: '', engine: '' };
+      }
       directTierCooldownUntil[i] = Date.now() + 30_000;
     }
   }
@@ -1068,9 +1123,10 @@ export function startWebVideoSubtitleTap(
   const asrUseItn = Boolean(opts.asrUseItn);
   const asrThreads =
     typeof opts.asrThreads === 'number' ? Math.max(0, Math.min(6, Math.round(opts.asrThreads))) : 0;
-  const syncOffsetMs = clampSyncOffsetMs(opts.syncOffsetMs);
+  let currentSyncOffsetMs = clampSyncOffsetMs(opts.syncOffsetMs);
 
   let stopped = false;
+  const activeAbortControllers = new Set<AbortController>();
   let processor: ScriptProcessorNode | null = null;
   let muteSink: GainNode | null = null;
   let shadowVideo: HTMLVideoElement | null = null;
@@ -1115,6 +1171,12 @@ export function startWebVideoSubtitleTap(
   }
   const processedSegmentKeys = new Set<string>();
   let pendingUtterances: PendingUtterance[] = [];
+  const MAX_RAW_SEGMENT_BYTES = 8 * 1024 * 1024;
+  const MAX_AUDIO_DECODE_BYTES = 6 * 1024 * 1024;
+  const MAX_PENDING_DECODE_SEGMENTS = 4;
+  const MAX_PENDING_UTTERANCES = 10;
+  let pendingDecodeQueue: Array<{ seg: IngestedMediaSegment; gen: number }> = [];
+  let decodingSegment = false;
 
   const TARGET_RATE = 16000;
   const VAD_THRESHOLD = 0.008;
@@ -1224,7 +1286,7 @@ export function startWebVideoSubtitleTap(
     if (shouldTryBackend) {
       try {
         const audioBase64 = bytesToBase64(wavBytes);
-        const resp = await proxyAwareFetch(
+        const resp = await fetchWithTimeout(
           endpointUrl,
           {
             method: 'POST',
@@ -1235,7 +1297,8 @@ export function startWebVideoSubtitleTap(
               prevContext: prevCtx,
             }),
           },
-          true
+          18_000,
+          { useProxyAware: true, activeControllers: activeAbortControllers }
         );
         const data = (await resp.json().catch(() => ({}))) as {
           ja?: string;
@@ -1255,12 +1318,15 @@ export function startWebVideoSubtitleTap(
           return { ja: '', zh: '', error: data.error };
         }
       } catch {
+        if (stopped) {
+          return { ja: '', zh: '' };
+        }
         // Fall through to direct Free Cloud ASR if backend unreachable
       }
     }
 
     // 3) Direct Free Public Cloud ASR fallback (zero backend, zero API key)
-    return transcribeWavDirectFreeCloud(wavBytes);
+    return transcribeWavDirectFreeCloud(wavBytes, activeAbortControllers, () => stopped);
   };
 
   const commitTranscribedCue = (
@@ -1662,18 +1728,24 @@ export function startWebVideoSubtitleTap(
     muteSink.connect(ctx.destination);
   };
 
-  // Decode an in-memory HLS segment (MPEG-TS / fMP4 / AAC) into exact timestamped VAD speech chunks
-  const ingestMediaSegment = (seg: IngestedMediaSegment) => {
-    if (stopped || !segmentCaptureMode || !decodeAudioCtx) return;
-    if (!seg.bytes || seg.bytes.byteLength < 64) return;
-    if (processedSegmentKeys.has(seg.key)) return;
-    processedSegmentKeys.add(seg.key);
-    if (processedSegmentKeys.size > 160) {
-      const oldest = processedSegmentKeys.values().next().value;
-      if (oldest) processedSegmentKeys.delete(oldest);
-    }
+  // Decode an in-memory HLS segment (MPEG-TS / fMP4 / AAC) sequentially with strict memory/window bounds
+  const processNextDecodeSegment = () => {
+    if (stopped || decodingSegment || !decodeAudioCtx || pendingDecodeQueue.length === 0) return;
+    const playSec = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    pendingDecodeQueue = pendingDecodeQueue
+      .filter((item) => {
+        const dur = Number.isFinite(item.seg.durationSec) && item.seg.durationSec > 0 ? item.seg.durationSec : 4;
+        return (
+          item.gen === seekGeneration &&
+          item.seg.startSec + dur >= playSec - 2.0 &&
+          item.seg.startSec <= playSec + 32.0
+        );
+      })
+      .sort((a, b) => Math.abs(a.seg.startSec - playSec) - Math.abs(b.seg.startSec - playSec));
+    if (pendingDecodeQueue.length === 0) return;
 
-    const genAtIngest = seekGeneration;
+    const next = pendingDecodeQueue.shift()!;
+    const { seg, gen: genAtIngest } = next;
     const segStartMs = Math.max(0, Math.round(seg.startSec * 1000));
 
     let audioBytes: Uint8Array | null = null;
@@ -1685,18 +1757,27 @@ export function startWebVideoSubtitleTap(
     if (looksLikeMpegTs) {
       audioBytes = extractAudioTrackFromMpegTs(seg.bytes);
     } else if (seg.initBytes && seg.initBytes.byteLength > 0) {
-      const combined = new Uint8Array(seg.initBytes.byteLength + seg.bytes.byteLength);
-      combined.set(seg.initBytes, 0);
-      combined.set(seg.bytes, seg.initBytes.byteLength);
-      audioBytes = combined;
+      if (seg.initBytes.byteLength + seg.bytes.byteLength <= MAX_AUDIO_DECODE_BYTES) {
+        const combined = new Uint8Array(seg.initBytes.byteLength + seg.bytes.byteLength);
+        combined.set(seg.initBytes, 0);
+        combined.set(seg.bytes, seg.initBytes.byteLength);
+        audioBytes = combined;
+      }
     } else {
       audioBytes = seg.bytes;
     }
 
-    if (!audioBytes || audioBytes.byteLength < 64) return;
+    if (!audioBytes || audioBytes.byteLength < 64 || audioBytes.byteLength > MAX_AUDIO_DECODE_BYTES) {
+      if (pendingDecodeQueue.length > 0) {
+        window.setTimeout(processNextDecodeSegment, 0);
+      }
+      return;
+    }
+
     // Copy to a detached ArrayBuffer because decodeAudioData neuters the buffer it receives
     const copyBuf = new ArrayBuffer(audioBytes.byteLength);
     new Uint8Array(copyBuf).set(audioBytes);
+    decodingSegment = true;
 
     void decodeAudioCtx
       .decodeAudioData(copyBuf)
@@ -1745,6 +1826,13 @@ export function startWebVideoSubtitleTap(
               rmsFrames: localRms.slice(),
               gen: genAtIngest,
             });
+            if (pendingUtterances.length > MAX_PENDING_UTTERANCES) {
+              const curPlayMs = Math.round((Number.isFinite(video.currentTime) ? video.currentTime : 0) * 1000);
+              pendingUtterances = pendingUtterances
+                .filter((u) => u.gen === seekGeneration && u.endMs >= curPlayMs - 1500)
+                .sort((a, b) => a.startMs - b.startMs)
+                .slice(0, MAX_PENDING_UTTERANCES);
+            }
           }
           localChunks = [];
           localRms = [];
@@ -1811,7 +1899,35 @@ export function startWebVideoSubtitleTap(
       })
       .catch(() => {
         // Skip undecodable/non-audio init fragment silently
+      })
+      .finally(() => {
+        decodingSegment = false;
+        if (!stopped && pendingDecodeQueue.length > 0) {
+          window.setTimeout(processNextDecodeSegment, 0);
+        }
       });
+  };
+
+  const ingestMediaSegment = (seg: IngestedMediaSegment) => {
+    if (stopped || !segmentCaptureMode || !decodeAudioCtx) return;
+    if (!seg.bytes || seg.bytes.byteLength < 64 || seg.bytes.byteLength > MAX_RAW_SEGMENT_BYTES) return;
+    const playSec = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const durSec = Number.isFinite(seg.durationSec) && seg.durationSec > 0 ? seg.durationSec : 4;
+    if (seg.startSec + durSec < playSec - 2.0 || seg.startSec > playSec + 32.0) return;
+    if (processedSegmentKeys.has(seg.key)) return;
+    processedSegmentKeys.add(seg.key);
+    if (processedSegmentKeys.size > 160) {
+      const oldest = processedSegmentKeys.values().next().value;
+      if (oldest) processedSegmentKeys.delete(oldest);
+    }
+
+    pendingDecodeQueue.push({ seg, gen: seekGeneration });
+    if (pendingDecodeQueue.length > MAX_PENDING_DECODE_SEGMENTS) {
+      pendingDecodeQueue = pendingDecodeQueue
+        .sort((a, b) => Math.abs(a.seg.startSec - playSec) - Math.abs(b.seg.startSec - playSec))
+        .slice(0, MAX_PENDING_DECODE_SEGMENTS);
+    }
+    processNextDecodeSegment();
   };
 
   // 60fps KTV karaoke & millisecond cue renderer
@@ -1824,7 +1940,7 @@ export function startWebVideoSubtitleTap(
       drainPendingUtterances();
     }
     if (lookAheadActive) {
-      const playMs = Math.max(0, Math.round(video.currentTime * 1000) + syncOffsetMs);
+      const playMs = Math.max(0, Math.round(video.currentTime * 1000) + currentSyncOffsetMs);
       const cue = pickActiveSubtitleCue(cueQueue, playMs, 560, 220);
       if (cue) {
         const dur = Math.max(300, cue.endMs - cue.startMs);
@@ -2020,12 +2136,16 @@ export function startWebVideoSubtitleTap(
 
   return {
     ingestMediaSegment,
+    setSyncOffsetMs: (offsetMs: number) => {
+      currentSyncOffsetMs = clampSyncOffsetMs(offsetMs);
+    },
     skipSyncWait: () => {
       finishSyncPrebuffer();
     },
     reset: () => {
       seekGeneration++;
       clearBuffers();
+      pendingDecodeQueue = [];
       pendingUtterances = [];
       processedSegmentKeys.clear();
       cueQueue = [];
@@ -2035,6 +2155,14 @@ export function startWebVideoSubtitleTap(
     },
     stop: () => {
       stopped = true;
+      for (const ctrl of activeAbortControllers) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+      activeAbortControllers.clear();
       finishSyncPrebuffer();
       if (prebufferDeadlineTimer !== null) {
         window.clearTimeout(prebufferDeadlineTimer);
@@ -2047,6 +2175,7 @@ export function startWebVideoSubtitleTap(
       video.removeEventListener('seeked', onMainSeeked);
       teardownShadowVideo();
       clearBuffers();
+      pendingDecodeQueue = [];
       pendingUtterances = [];
       processedSegmentKeys.clear();
       cueQueue = [];
