@@ -193,6 +193,256 @@ export function detectMp4CodecHintsFromHeader(bytes: Uint8Array): {
   return { hasHevc, hasUnsupportedAudio, moovBytes };
 }
 
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset] << 24) >>> 0) +
+    (bytes[offset + 1] << 16) +
+    (bytes[offset + 2] << 8) +
+    bytes[offset + 3]
+  );
+}
+
+function readBoxType(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3]
+  );
+}
+
+function parseMvhdBoxAt(bytes: Uint8Array, payloadStart: number, boxEnd: number): number | null {
+  if (payloadStart + 20 > boxEnd || boxEnd > bytes.byteLength) return null;
+  const version = bytes[payloadStart];
+  let timescale = 0;
+  let duration = 0;
+  if (version === 0) {
+    if (payloadStart + 20 > bytes.byteLength) return null;
+    timescale = readUint32BE(bytes, payloadStart + 12);
+    duration = readUint32BE(bytes, payloadStart + 16);
+  } else if (version === 1) {
+    if (payloadStart + 32 > bytes.byteLength) return null;
+    timescale = readUint32BE(bytes, payloadStart + 20);
+    const hi = readUint32BE(bytes, payloadStart + 24);
+    const lo = readUint32BE(bytes, payloadStart + 28);
+    duration = hi * 4294967296 + lo;
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(timescale) || timescale < 1 || timescale > 10_000_000) return null;
+  if (!Number.isFinite(duration) || duration <= 0) return null;
+  const seconds = duration / timescale;
+  if (!Number.isFinite(seconds) || seconds < 0.5 || seconds > 86_400) return null;
+  return Math.round(seconds * 10) / 10;
+}
+
+/**
+ * Extracts real playback duration (seconds) from an MP4 `mvhd` Movie Header box inside `moov`.
+ * Works on opening slices (faststart MP4s like PikPak original, even with 16MB+ `moov` because
+ * `mvhd` is always at the start of `moov`) as well as tail slices (non-faststart MP4s).
+ */
+export function parseMp4DurationSeconds(bytes: Uint8Array): number | null {
+  const len = bytes.byteLength;
+  if (len < 32) return null;
+
+  // 1) Structured top-level walk when buffer begins at file offset 0 (ftyp/moov/free/wide/mdat)
+  let offset = 0;
+  let steps = 0;
+  while (offset + 8 <= len && steps < 12) {
+    steps++;
+    const size32 = readUint32BE(bytes, offset);
+    const type = readBoxType(bytes, offset + 4);
+    let headerSize = 8;
+    let boxSize = size32;
+    if (size32 === 1 && offset + 16 <= len) {
+      headerSize = 16;
+      const hi = readUint32BE(bytes, offset + 8);
+      const lo = readUint32BE(bytes, offset + 12);
+      boxSize = hi * 4294967296 + lo;
+    } else if (size32 === 0) {
+      boxSize = len - offset;
+    }
+    if (type === 'moov') {
+      let childOff = offset + headerSize;
+      const childLimit = Math.min(len, offset + Math.min(boxSize, len - offset + 1_000_000));
+      let childSteps = 0;
+      while (childOff + 8 <= childLimit && childSteps < 24) {
+        childSteps++;
+        const cSize = readUint32BE(bytes, childOff);
+        const cType = readBoxType(bytes, childOff + 4);
+        if (cType === 'mvhd') {
+          const cEnd = cSize >= 28 ? Math.min(len, childOff + cSize) : len;
+          const dur = parseMvhdBoxAt(bytes, childOff + 8, cEnd);
+          if (dur !== null) return dur;
+        }
+        if (cSize < 8) break;
+        childOff += cSize;
+      }
+      break;
+    }
+    if (type !== 'ftyp' && type !== 'free' && type !== 'wide' && type !== 'skip' && type !== 'mdat' && type !== 'uuid') {
+      break;
+    }
+    if (!Number.isFinite(boxSize) || boxSize < 8) break;
+    offset += boxSize;
+  }
+
+  // 2) Fallback scan for tail slices where `mvhd` starts mid-buffer (strict version + reserved validation)
+  for (let i = 4; i + 24 <= len; i++) {
+    if (bytes[i] === 0x6d && bytes[i + 1] === 0x76 && bytes[i + 2] === 0x68 && bytes[i + 3] === 0x64) {
+      const boxSize = readUint32BE(bytes, i - 4);
+      const payload = i + 4;
+      const version = bytes[payload];
+      if (
+        (version === 0 && boxSize >= 108 && boxSize <= 256) ||
+        (version === 1 && boxSize >= 120 && boxSize <= 256)
+      ) {
+        // Check ISO BMFF reserved 3 bytes are all zero
+        if (bytes[payload + 1] === 0 && bytes[payload + 2] === 0 && bytes[payload + 3] === 0) {
+          const dur = parseMvhdBoxAt(bytes, payload, Math.min(len, i - 4 + boxSize));
+          if (dur !== null) return dur;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const TS_PTS_MODULO = 1n << 33n;
+const TS_PTS_MASK = TS_PTS_MODULO - 1n;
+
+function decodePesPtsAt(bytes: Uint8Array, off: number): bigint | null {
+  if (off + 5 > bytes.byteLength) return null;
+  const b0 = bytes[off];
+  const b1 = bytes[off + 1];
+  const b2 = bytes[off + 2];
+  const b3 = bytes[off + 3];
+  const b4 = bytes[off + 4];
+  // Marker bits validation: b0 LSB=1, b2 LSB=1, b4 LSB=1
+  if ((b0 & 0x01) !== 1 || (b2 & 0x01) !== 1 || (b4 & 0x01) !== 1) return null;
+  const top = (b0 >> 4) & 0x0f;
+  if (top !== 0x02 && top !== 0x03) return null;
+  return (
+    (BigInt(b0 & 0x0e) << 29n) |
+    (BigInt(b1) << 22n) |
+    (BigInt(b2 & 0xfe) << 14n) |
+    (BigInt(b3) << 7n) |
+    (BigInt(b4 & 0xfe) >> 1n)
+  );
+}
+
+/**
+ * Finds the earliest (`fromEnd = false`) or latest (`fromEnd = true`) valid 33-bit 90kHz PES PTS
+ * inside a raw 188-byte MPEG-TS buffer (e.g. PikPak `category=transcoded`).
+ */
+export function extractPesPtsFromTsBuffer(bytes: Uint8Array, fromEnd: boolean): bigint | null {
+  const len = bytes.byteLength;
+  if (len < 376) return null;
+
+  // Locate true 188-byte packet alignment (two consecutive 0x47 sync bytes)
+  let align = -1;
+  const maxProbe = Math.min(len - 376, 188 * 4);
+  for (let i = 0; i <= maxProbe; i++) {
+    if (bytes[i] === 0x47 && bytes[i + 188] === 0x47) {
+      if (i + 376 >= len || bytes[i + 376] === 0x47) {
+        align = i;
+        break;
+      }
+    }
+  }
+  if (align < 0) return null;
+
+  const packetCount = Math.floor((len - align) / 188);
+  const startIdx = fromEnd ? packetCount - 1 : 0;
+  const endIdx = fromEnd ? -1 : packetCount;
+  const step = fromEnd ? -1 : 1;
+
+  for (let p = startIdx; p !== endIdx; p += step) {
+    const pkt = align + p * 188;
+    const pusi = (bytes[pkt + 1] & 0x40) !== 0;
+    if (!pusi) continue;
+    const afc = (bytes[pkt + 3] >> 4) & 0x03;
+    if (afc === 0 || afc === 2) continue; // no payload
+    let off = pkt + 4;
+    if (afc === 3) {
+      const afLen = bytes[off];
+      off += 1 + afLen;
+    }
+    if (off + 14 > pkt + 188) continue;
+    // PES start code prefix 0x00 0x00 0x01
+    if (bytes[off] !== 0x00 || bytes[off + 1] !== 0x00 || bytes[off + 2] !== 0x01) continue;
+    const streamId = bytes[off + 3];
+    // Accept video (0xE0-0xEF) and audio (0xC0-0xDF) elementary streams
+    const isMediaStream =
+      (streamId >= 0xe0 && streamId <= 0xef) || (streamId >= 0xc0 && streamId <= 0xdf);
+    if (!isMediaStream) continue;
+    const ptsDtsFlags = (bytes[off + 7] >> 6) & 0x03;
+    if (ptsDtsFlags !== 2 && ptsDtsFlags !== 3) continue;
+    const pts = decodePesPtsAt(bytes, off + 9);
+    if (pts !== null) return pts;
+  }
+  return null;
+}
+
+/**
+ * Computes real MPEG-TS duration (seconds) from head + tail byte slices via 33-bit PES PTS wrap math.
+ */
+export function computeTsDurationSeconds(
+  headBytes: Uint8Array,
+  tailBytes: Uint8Array
+): number | null {
+  const headPts = extractPesPtsFromTsBuffer(headBytes, false);
+  const tailPts = extractPesPtsFromTsBuffer(tailBytes, true);
+  if (headPts === null || tailPts === null) return null;
+  const deltaPts = (tailPts - headPts) & TS_PTS_MASK;
+  // Reject backward/rollover anomalies exceeding half the 33-bit clock (~13.2 hours)
+  if (deltaPts >= 1n << 32n) return null;
+  const seconds = Number(deltaPts) / 90_000;
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 46_800) return null;
+  return Math.round(seconds * 10) / 10;
+}
+
+/**
+ * Returns percentage (1-100) of route duration relative to the longest known route in the list.
+ */
+export function getRouteDurationRatioPct(
+  durationSeconds?: number,
+  maxDurationSeconds?: number
+): number | null {
+  if (
+    typeof durationSeconds !== 'number' ||
+    typeof maxDurationSeconds !== 'number' ||
+    !Number.isFinite(durationSeconds) ||
+    !Number.isFinite(maxDurationSeconds) ||
+    durationSeconds <= 0 ||
+    maxDurationSeconds <= 0
+  ) {
+    return null;
+  }
+  return Math.max(1, Math.min(100, Math.round((durationSeconds / maxDurationSeconds) * 100)));
+}
+
+/**
+ * Flags a route whose real duration is notably shorter than the longest known route in the same
+ * video's route list (e.g. PikPak half-duration transcoded or truncated original files).
+ */
+export function isRouteDurationSignificantlyShorter(
+  durationSeconds?: number,
+  maxDurationSeconds?: number
+): boolean {
+  if (
+    typeof durationSeconds !== 'number' ||
+    typeof maxDurationSeconds !== 'number' ||
+    !Number.isFinite(durationSeconds) ||
+    !Number.isFinite(maxDurationSeconds) ||
+    durationSeconds <= 0 ||
+    maxDurationSeconds <= 0
+  ) {
+    return false;
+  }
+  return durationSeconds < maxDurationSeconds * 0.78 && maxDurationSeconds - durationSeconds >= 300;
+}
+
 /**
  * Returns true for container formats that Android WebView HTML5 <video> cannot demux natively
  * and that should automatically route through the built-in Media3 ExoPlayer hardware engine.

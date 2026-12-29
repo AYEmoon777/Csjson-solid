@@ -11,6 +11,12 @@ import {
   rankRoutesBySpeedAndQuality,
 } from './verifyQueue.ts';
 import {
+  computeTsDurationSeconds,
+  extractPesPtsFromTsBuffer,
+  parseMp4DurationSeconds,
+  sniffContainerFromBytes,
+} from './streamContainer.ts';
+import {
   detectDynamicPlayerConfig,
   isExternalSocialOrPromoUrl,
   normalizeSafeUrl,
@@ -1627,14 +1633,74 @@ async function verifyStreamPlayabilityInner(
     }
     const magic = classifySegmentBytes(segRes.bytes, segRes.contentType);
     const totalBytes = segRes.contentLength;
-    const isShortMp4 = totalBytes !== undefined && totalBytes > 0 && totalBytes < MIN_FULL_MP4_BYTES;
+
+    // Extract real duration for MP4 (faststart mvhd in head 4KB, or tail mvhd) and raw MPEG-TS (head/tail PES PTS)
+    let durationSeconds: number | undefined;
+    if (magic.valid && segRes.bytes && segRes.bytes.byteLength >= 32) {
+      const detectedContainer = sniffContainerFromBytes(segRes.bytes);
+      if (detectedContainer === 'mp4' || effectiveType === 'mp4') {
+        const headDur = parseMp4DurationSeconds(segRes.bytes);
+        if (headDur !== null) {
+          durationSeconds = headDur;
+        } else if (totalBytes && totalBytes > 65_536) {
+          try {
+            const tailStart = Math.max(0, totalBytes - 131_072);
+            const tailRes = await sessionRequest(candidate.streamUrl, {
+              timeoutMs: 3200,
+              headers: { ...reqHeaders, Range: `bytes=${tailStart}-${totalBytes - 1}` },
+              maxBytes: 131_072,
+            });
+            if (tailRes.status >= 200 && tailRes.status < 400 && tailRes.bytes) {
+              const tailDur = parseMp4DurationSeconds(tailRes.bytes);
+              if (tailDur !== null) durationSeconds = tailDur;
+            }
+          } catch {
+            // Optional tail duration probe must never fail a valid route
+          }
+        }
+      }
+      if (durationSeconds === undefined && detectedContainer === 'mpegts' && totalBytes && totalBytes > 262_144) {
+        try {
+          let headBytes: Uint8Array = segRes.bytes;
+          if (extractPesPtsFromTsBuffer(headBytes, false) === null) {
+            const headRes = await sessionRequest(candidate.streamUrl, {
+              timeoutMs: 3200,
+              headers: { ...reqHeaders, Range: 'bytes=0-65535' },
+              maxBytes: 65_536,
+            });
+            if (headRes.status >= 200 && headRes.status < 400 && headRes.bytes) {
+              headBytes = headRes.bytes;
+            }
+          }
+          const tailStart = Math.max(0, totalBytes - 131_072);
+          const tailRes = await sessionRequest(candidate.streamUrl, {
+            timeoutMs: 3200,
+            headers: { ...reqHeaders, Range: `bytes=${tailStart}-${totalBytes - 1}` },
+            maxBytes: 131_072,
+          });
+          if (tailRes.status >= 200 && tailRes.status < 400 && tailRes.bytes) {
+            const tsDur = computeTsDurationSeconds(headBytes, tailRes.bytes);
+            if (tsDur !== null) durationSeconds = tsDur;
+          }
+        } catch {
+          // Optional TS tail duration probe must never fail a valid route
+        }
+      }
+    }
+
+    const isShortMp4 =
+      durationSeconds !== undefined
+        ? durationSeconds < MIN_FULL_VIDEO_SECONDS
+        : totalBytes !== undefined && totalBytes > 0 && totalBytes < MIN_FULL_MP4_BYTES;
     const isAdSuspect =
       isLikelyAdOrPreviewStreamUrl(candidate.streamUrl) ||
+      (durationSeconds !== undefined && durationSeconds < LIKELY_AD_MAX_SECONDS) ||
       (totalBytes !== undefined && totalBytes > 0 && totalBytes < LIKELY_AD_MP4_BYTES);
     const sizeHint =
       totalBytes !== undefined && totalBytes > 0
         ? ` · ${(totalBytes / 1024 / 1024).toFixed(1)} MB`
         : '';
+    const durHint = durationSeconds !== undefined ? ` · 时长 ${formatDurationLabel(durationSeconds)}` : '';
     const mp4Dims = parseMp4Dimensions(segRes.bytes);
     const hintSpec = inferQualityFromHints(candidate.streamUrl, candidate.serverLabel, candidate.embedUrl);
     const mp4Spec: VideoSpecInfo | undefined = mp4Dims
@@ -1661,13 +1727,14 @@ async function verifyStreamPlayabilityInner(
       capturedKeys: candidate.keys,
       playable: magic.valid,
       statusText: magic.valid
-        ? `${isAdSuspect ? '疑似广告/短片 · ' : isShortMp4 ? '短片 · ' : '可播 · '}${magic.note}${sizeHint}`
+        ? `${isAdSuspect ? '疑似广告/短片 · ' : isShortMp4 ? '短片 · ' : '可播 · '}${magic.note}${durHint}${sizeHint}`
         : magic.note,
       segmentUrl: candidate.streamUrl,
       segmentStatus: segRes.status,
       segmentContentType: segRes.contentType,
       segmentMagic: magic.kind,
       requiresReferer: Boolean(candidate.headers.referer),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
       isShortClip: isShortMp4,
       isAdSuspect,
       responseLatencyMs,

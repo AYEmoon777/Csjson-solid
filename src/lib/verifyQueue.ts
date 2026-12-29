@@ -301,7 +301,9 @@ export function mergeProbedRouteResult<T extends MergeableRouteLike>(
     return probed;
   }
   if (probed.playable) {
-    return probed;
+    return original.durationSeconds !== undefined && probed.durationSeconds === undefined
+      ? { ...probed, durationSeconds: original.durationSeconds }
+      : probed;
   }
   // Confirmed ad, live-cam rolling window, or non-media HTML body
   if (

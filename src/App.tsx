@@ -1617,6 +1617,65 @@ export default function App() {
     []
   );
 
+  const stampResolvedRouteDuration = useCallback(
+    (historyId: string | undefined, streamUrl: string, durationSeconds?: number) => {
+      if (
+        !streamUrl ||
+        typeof durationSeconds !== 'number' ||
+        !Number.isFinite(durationSeconds) ||
+        durationSeconds <= 1
+      ) {
+        return;
+      }
+      const rounded = Math.round(durationSeconds * 10) / 10;
+      setHistoryPlayerState((prev) => {
+        if (!prev || prev.rawUrl !== streamUrl || !prev.routes?.length) return prev;
+        const target = prev.routes.find((opt) => opt.route.streamUrl === streamUrl);
+        if (!target) return prev;
+        if (
+          typeof target.route.durationSeconds === 'number' &&
+          Math.abs(target.route.durationSeconds - rounded) < 2
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          routes: prev.routes.map((opt) =>
+            opt.route.streamUrl === streamUrl
+              ? { ...opt, route: { ...opt.route, durationSeconds: rounded } }
+              : opt
+          ),
+        };
+      });
+      if (historyId) {
+        setSessionRoutesById((prev) => {
+          const entry = prev[historyId];
+          if (!entry?.routes?.length) return prev;
+          const target = entry.routes.find((opt) => opt.route.streamUrl === streamUrl);
+          if (!target) return prev;
+          if (
+            typeof target.route.durationSeconds === 'number' &&
+            Math.abs(target.route.durationSeconds - rounded) < 2
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [historyId]: {
+              ...entry,
+              routes: entry.routes.map((opt) =>
+                opt.route.streamUrl === streamUrl
+                  ? { ...opt, route: { ...opt.route, durationSeconds: rounded } }
+                  : opt
+              ),
+            },
+          };
+        });
+      }
+    },
+    []
+  );
+
   const handleSelectSeriesEpisode = useCallback(
     async (
       episode: SeriesEpisodeItem,
@@ -2718,6 +2777,11 @@ export default function App() {
                 }}
                 onPlaybackReady={({ durationSeconds, videoWidth, videoHeight }) => {
                   setGlobalPlayerReady(true);
+                  stampResolvedRouteDuration(
+                    activeHistoryId,
+                    historyPlayerState.rawUrl,
+                    durationSeconds
+                  );
                   if (!activeHistoryId) return;
                   const liveItemForLearn = historyPlayerState.item;
                   const analysis = learnStreamLinkProfile({
@@ -2757,6 +2821,11 @@ export default function App() {
                   videoWidth,
                   videoHeight,
                 }) => {
+                  stampResolvedRouteDuration(
+                    activeHistoryId,
+                    historyPlayerState.rawUrl,
+                    durationSeconds
+                  );
                   if (!activeHistoryId) return;
                   handleUpdateWatchProgress(
                     activeHistoryId,

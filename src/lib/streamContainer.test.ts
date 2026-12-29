@@ -5,13 +5,17 @@ import test from 'node:test';
 import {
   buildWebViewDecodeErrorMessage,
   classifyStreamVariant,
+  computeTsDurationSeconds,
   detectMp4CodecHintsFromHeader,
   formatContainerDisplayLabel,
   formatHumanFileSize,
+  getRouteDurationRatioPct,
   getStreamVariantInfo,
+  isRouteDurationSignificantlyShorter,
   isWebViewUnsupportedContainer,
   parseContentRangeTotalBytes,
   parseDetectedContainerHeader,
+  parseMp4DurationSeconds,
   shouldProactivelySniffStreamContainer,
   sniffContainerFromBytes,
 } from './streamContainer';
@@ -301,6 +305,62 @@ test('classifyStreamVariant and getStreamVariantInfo distinguish original vs tra
   // Active border class must NOT override background fill color block
   assert.doesNotMatch(origInfo.chipActiveBorderClass, /\bbg-/);
   assert.doesNotMatch(transInfo.chipActiveBorderClass, /\bbg-/);
+});
+
+test('parseMp4DurationSeconds extracts real duration from mvhd v0/v1 faststart and tail slices', () => {
+  // Faststart MP4: ftyp (28B) + moov (17MB declared!) + mvhd v0 (108B) inside first 4KB
+  const v0Buf = new Uint8Array(512);
+  const v0 = new DataView(v0Buf.buffer);
+  v0.setUint32(0, 28, false);
+  v0Buf.set([0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d], 4); // ftypisom
+  v0.setUint32(28, 17_531_691, false); // huge moov
+  v0Buf.set([0x6d, 0x6f, 0x6f, 0x76], 32); // moov
+  v0.setUint32(36, 108, false); // mvhd box size
+  v0Buf.set([0x6d, 0x76, 0x68, 0x64], 40); // mvhd
+  v0Buf[44] = 0; // version 0
+  v0.setUint32(44 + 12, 1000, false); // timescale = 1000
+  v0.setUint32(44 + 16, 11_745_000, false); // 11745s = 3:15:45
+  assert.equal(parseMp4DurationSeconds(v0Buf), 11745);
+
+  // Tail slice fallback with mvhd version 1 (64-bit duration)
+  const v1Tail = new Uint8Array(256);
+  const v1 = new DataView(v1Tail.buffer);
+  v1.setUint32(40, 120, false);
+  v1Tail.set([0x6d, 0x76, 0x68, 0x64], 44); // mvhd
+  v1Tail[48] = 1; // version 1
+  v1.setUint32(48 + 20, 90_000, false); // timescale = 90000
+  v1.setUint32(48 + 24, 0, false);
+  v1.setUint32(48 + 28, 5_872_500 * 90, false); // 5872.5s (half duration!)
+  assert.equal(parseMp4DurationSeconds(v1Tail), 5872.5);
+
+  // Short/truncated detection
+  assert.equal(isRouteDurationSignificantlyShorter(5872.5, 11745), true);
+  assert.equal(getRouteDurationRatioPct(5872.5, 11745), 50);
+  // Small rounding difference (e.g. 2s transcode drift) must NOT warn
+  assert.equal(isRouteDurationSignificantlyShorter(11743, 11745), false);
+});
+
+test('computeTsDurationSeconds decodes head/tail 188B MPEG-TS PES PTS accurately', () => {
+  const buildTsChunk = (pts90k: bigint): Uint8Array => {
+    const buf = new Uint8Array(188 * 2);
+    buf[0] = 0x47;
+    buf[1] = 0x40; // PUSI = 1
+    buf[2] = 0x11;
+    buf[3] = 0x10; // payload only
+    buf.set([0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05], 4); // PES video + PTS only
+    const p = pts90k & ((1n << 33n) - 1n);
+    buf[13] = 0x21 | Number((p >> 29n) & 0x0en);
+    buf[14] = Number((p >> 22n) & 0xffn);
+    buf[15] = 0x01 | Number((p >> 14n) & 0xfen);
+    buf[16] = Number((p >> 7n) & 0xffn);
+    buf[17] = 0x01 | Number((p << 1n) & 0xfen);
+    buf[188] = 0x47;
+    buf[189] = 0x00;
+    return buf;
+  };
+  const head = buildTsChunk(90_000n * 10n);
+  const tail = buildTsChunk(90_000n * 6010n); // exactly 6000s = 1:40:00
+  assert.equal(computeTsDurationSeconds(head, tail), 6000);
 });
 
 

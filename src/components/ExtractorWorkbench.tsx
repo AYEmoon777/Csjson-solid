@@ -122,7 +122,11 @@ import {
   type SavedPlayerGesture,
 } from '../lib/nativeBrowser';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
-import { getStreamVariantInfo } from '../lib/streamContainer';
+import {
+  getRouteDurationRatioPct,
+  getStreamVariantInfo,
+  isRouteDurationSignificantlyShorter,
+} from '../lib/streamContainer';
 import {
   clearDefaultExternalPlayer,
   loadDefaultExternalPlayer,
@@ -7949,6 +7953,31 @@ export function ExtractorWorkbench({
                               route.serverLabel,
                               route.statusText
                             );
+                            const maxRouteDurationSec = visibleRoutesWithIdx.reduce(
+                              (max, x) =>
+                                typeof x.route.durationSeconds === 'number' &&
+                                Number.isFinite(x.route.durationSeconds) &&
+                                x.route.durationSeconds > max
+                                  ? x.route.durationSeconds
+                                  : max,
+                              0
+                            );
+                            const activeDurationShort = isRouteDurationSignificantlyShorter(
+                              route.durationSeconds,
+                              maxRouteDurationSec
+                            );
+                            const activeDurationPct = getRouteDurationRatioPct(
+                              route.durationSeconds,
+                              maxRouteDurationSec
+                            );
+                            const hasAnyShortRoute =
+                              maxRouteDurationSec > 0 &&
+                              visibleRoutesWithIdx.some(({ route: r }) =>
+                                isRouteDurationSignificantlyShorter(
+                                  r.durationSeconds,
+                                  maxRouteDurationSec
+                                )
+                              );
 
                             return (
                               <div className="border-t border-slate-200/80 pt-2.5 space-y-2 min-w-0 overflow-hidden">
@@ -7984,6 +8013,11 @@ export function ExtractorWorkbench({
                                         最快 {formatLatencyLabel(fastestMs)}
                                       </span>
                                     )}
+                                    {hasAnyShortRoute && (
+                                      <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700 whitespace-nowrap">
+                                        含偏短线路
+                                      </span>
+                                    )}
                                     <span className="hidden sm:inline text-[10px] text-slate-400">
                                       按速度与质量自动排序
                                     </span>
@@ -8014,6 +8048,17 @@ export function ExtractorWorkbench({
                                     const active = listIdx === safeTabIdx;
                                     const probingThis = Boolean(probingRouteUrls[r.streamUrl]);
                                     const rMs = r.responseLatencyMs;
+                                    const rDur =
+                                      typeof r.durationSeconds === 'number' && r.durationSeconds > 0
+                                        ? r.durationSeconds
+                                        : undefined;
+                                    const isShortDur = isRouteDurationSignificantlyShorter(
+                                      rDur,
+                                      maxRouteDurationSec
+                                    );
+                                    const durPct = isShortDur
+                                      ? getRouteDurationRatioPct(rDur, maxRouteDurationSec)
+                                      : null;
                                     const variant = getStreamVariantInfo(
                                       r.streamUrl,
                                       r.serverLabel,
@@ -8024,6 +8069,16 @@ export function ExtractorWorkbench({
                                       : r.playable
                                         ? 'bg-emerald-500'
                                         : 'bg-rose-500';
+                                    const chipTitle = [
+                                      variant.reason,
+                                      rDur !== undefined
+                                        ? isShortDur
+                                          ? `实际时长 ${formatDurationLabel(rDur)}（约为最长线路 ${formatDurationLabel(maxRouteDurationSec)} 的 ${durPct}%，可能为半段/残缺直链）`
+                                          : `实际时长 ${formatDurationLabel(rDur)}`
+                                        : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ');
                                     return (
                                       <button
                                         key={`${r.streamUrl}-${oIdx}`}
@@ -8032,7 +8087,7 @@ export function ExtractorWorkbench({
                                         aria-selected={active}
                                         data-testid={`route-tab-${listIdx + 1}`}
                                         data-stream-variant={variant.kind}
-                                        title={variant.reason || undefined}
+                                        title={chipTitle || undefined}
                                         onClick={() => setSelectedRouteTabIdx(listIdx)}
                                         className={`shrink-0 inline-flex items-center gap-1.5 rounded-md border-[1.5px] px-2.5 py-1.5 text-[11px] font-medium transition-[border-color,box-shadow] whitespace-nowrap ${variant.chipFillClass} ${variant.chipTextClass} ${
                                           active
@@ -8052,6 +8107,19 @@ export function ExtractorWorkbench({
                                         {r.videoSpec?.qualityLabel && (
                                           <span className="text-[10px] opacity-80">
                                             {r.videoSpec.qualityLabel}
+                                          </span>
+                                        )}
+                                        {rDur !== undefined && (
+                                          <span
+                                            data-testid={`route-tab-duration-${listIdx + 1}`}
+                                            className={`font-mono text-[10px] ${
+                                              isShortDur
+                                                ? 'font-semibold text-rose-700'
+                                                : 'opacity-80'
+                                            }`}
+                                          >
+                                            {formatDurationLabel(rDur)}
+                                            {isShortDur ? ' 偏短' : ''}
                                           </span>
                                         )}
                                         {typeof rMs === 'number' ? (
@@ -8137,8 +8205,23 @@ export function ExtractorWorkbench({
                                       </span>
                                     )}
                                     {route.durationSeconds !== undefined && (
-                                      <span className="shrink-0 rounded bg-emerald-50 border border-emerald-200/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700">
+                                      <span
+                                        data-testid="active-route-duration-badge"
+                                        title={
+                                          activeDurationShort
+                                            ? `明显短于最长线路 (${formatDurationLabel(maxRouteDurationSec)})，可能为半段/残缺直链`
+                                            : `真实时长 ${formatDurationLabel(route.durationSeconds)}`
+                                        }
+                                        className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                          activeDurationShort
+                                            ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                            : 'bg-emerald-50 border-emerald-200/70 text-emerald-700'
+                                        }`}
+                                      >
                                         {formatDurationLabel(route.durationSeconds)}
+                                        {activeDurationShort && activeDurationPct !== null
+                                          ? ` · 偏短(${activeDurationPct}%)`
+                                          : ''}
                                       </span>
                                     )}
                                     {typeof routeDecMs === 'number' && (

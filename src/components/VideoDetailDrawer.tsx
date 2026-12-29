@@ -23,8 +23,13 @@ import type {
   SeriesEpisodeItem,
   SiteStreamLinkProfile,
 } from '../types/cloudstream';
-import { getStreamVariantInfo } from '../lib/streamContainer';
+import {
+  getRouteDurationRatioPct,
+  getStreamVariantInfo,
+  isRouteDurationSignificantlyShorter,
+} from '../lib/streamContainer';
 import { formatLatencyLabel, getLatencyTone } from '../lib/verifyQueue';
+import { formatDurationLabel } from '../lib/playbackVerifier';
 import {
   formatExpiryStatus,
   formatTtlDuration,
@@ -817,6 +822,20 @@ export function VideoDetailDrawer({
       getStreamVariantInfo(opt.route.streamUrl, opt.route.serverLabel, opt.route.statusText)
         .kind === 'transcoded'
   );
+  const maxDrawerDurationSec = drawerRouteList.reduce(
+    (max, opt) =>
+      typeof opt.route.durationSeconds === 'number' &&
+      Number.isFinite(opt.route.durationSeconds) &&
+      opt.route.durationSeconds > max
+        ? opt.route.durationSeconds
+        : max,
+    0
+  );
+  const drawerHasShortRoute =
+    maxDrawerDurationSec > 0 &&
+    drawerRouteList.some((opt) =>
+      isRouteDurationSignificantlyShorter(opt.route.durationSeconds, maxDrawerDurationSec)
+    );
   const showDrawerRoutesPanel =
     drawerRouteList.length > 1 ||
     (drawerRouteList.length === 1 &&
@@ -1095,9 +1114,16 @@ export function VideoDetailDrawer({
               className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-3 space-y-2.5"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
-                  播放线路 ({drawerRouteList.length})
-                </span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
+                    播放线路 ({drawerRouteList.length})
+                  </span>
+                  {drawerHasShortRoute && (
+                    <span className="rounded border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[9.5px] font-medium text-rose-700 whitespace-nowrap">
+                      含偏短
+                    </span>
+                  )}
+                </div>
                 {(drawerHasOriginalRoute || drawerHasTranscodedRoute) && (
                   <div className="flex items-center gap-1.5 text-[10px] whitespace-nowrap">
                     {drawerHasOriginalRoute && (
@@ -1127,7 +1153,29 @@ export function VideoDetailDrawer({
                     r.statusText
                   );
                   const rMs = r.responseLatencyMs;
+                  const rDur =
+                    typeof r.durationSeconds === 'number' && r.durationSeconds > 0
+                      ? r.durationSeconds
+                      : undefined;
+                  const isShortDur = isRouteDurationSignificantlyShorter(
+                    rDur,
+                    maxDrawerDurationSec
+                  );
+                  const durPct = isShortDur
+                    ? getRouteDurationRatioPct(rDur, maxDrawerDurationSec)
+                    : null;
                   const dotClass = r.playable ? 'bg-emerald-500' : 'bg-rose-500';
+                  const btnTitle = [
+                    variant.reason,
+                    rDur !== undefined
+                      ? isShortDur
+                        ? `真实时长 ${formatDurationLabel(rDur)}（约为最长线路 ${formatDurationLabel(maxDrawerDurationSec)} 的 ${durPct}%）`
+                        : `真实时长 ${formatDurationLabel(rDur)}`
+                      : '',
+                    r.statusText,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
                   return (
                     <button
                       key={`${r.streamUrl}-${opt.originalIdx}`}
@@ -1136,43 +1184,38 @@ export function VideoDetailDrawer({
                       data-stream-variant={variant.kind}
                       aria-pressed={isActiveRoute}
                       disabled={!onSelectRoute}
-                      title={variant.reason || r.statusText || undefined}
+                      title={btnTitle || undefined}
                       onClick={() => {
                         if (onSelectRoute && !isActiveRoute) {
                           onSelectRoute(opt);
                         }
                       }}
-                      className={`w-full min-w-0 flex items-center justify-between gap-2 rounded-lg border-[1.5px] px-2.5 py-2 text-left transition-[border-color,box-shadow] ${variant.chipFillClass} ${variant.chipTextClass} ${
+                      className={`w-full min-w-0 flex flex-col gap-1 rounded-lg border-[1.5px] px-2.5 py-2 text-left transition-[border-color,box-shadow] ${variant.chipFillClass} ${variant.chipTextClass} ${
                         isActiveRoute
                           ? variant.chipActiveBorderClass
                           : variant.chipBorderClass
                       } ${onSelectRoute && !isActiveRoute ? 'cursor-pointer active:scale-[0.99]' : 'cursor-default'}`}
                     >
-                      <div className="min-w-0 flex items-center gap-1.5">
-                        <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}`} />
-                        <span className="font-mono text-[11px] font-semibold shrink-0">
-                          #{idx + 1}
-                        </span>
-                        {variant.label && (
-                          <span
-                            className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-semibold leading-none ${variant.chipTagClass}`}
-                          >
-                            {variant.label}
+                      <div className="w-full min-w-0 flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}`} />
+                          <span className="font-mono text-[11px] font-semibold shrink-0">
+                            #{idx + 1}
                           </span>
-                        )}
-                        <span className="truncate text-[11.5px] font-medium">
-                          {r.serverLabel}
-                        </span>
-                      </div>
-                      <div className="shrink-0 flex items-center gap-1">
-                        {r.videoSpec?.qualityLabel && (
-                          <span className="font-mono text-[10px] opacity-80">
-                            {r.videoSpec.qualityLabel}
+                          {variant.label && (
+                            <span
+                              className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-semibold leading-none ${variant.chipTagClass}`}
+                            >
+                              {variant.label}
+                            </span>
+                          )}
+                          <span className="truncate text-[11.5px] font-medium">
+                            {r.serverLabel}
                           </span>
-                        )}
+                        </div>
                         {typeof rMs === 'number' ? (
                           <span
-                            className={`font-mono text-[10px] ${
+                            className={`shrink-0 font-mono text-[10px] ${
                               getLatencyTone(rMs) === 'fast'
                                 ? 'text-emerald-700'
                                 : getLatencyTone(rMs) === 'medium'
@@ -1183,8 +1226,33 @@ export function VideoDetailDrawer({
                             {formatLatencyLabel(rMs)}
                           </span>
                         ) : !r.playable ? (
-                          <span className="text-[10px] font-medium text-rose-600">FAIL</span>
+                          <span className="shrink-0 text-[10px] font-medium text-rose-600">FAIL</span>
                         ) : null}
+                      </div>
+                      <div className="w-full min-w-0 flex items-center justify-between gap-2 text-[10px]">
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          {rDur !== undefined ? (
+                            <span
+                              data-testid={`drawer-route-duration-${idx + 1}`}
+                              className={`font-mono tabular-nums whitespace-nowrap ${
+                                isShortDur
+                                  ? 'font-semibold text-rose-700'
+                                  : 'opacity-85'
+                              }`}
+                            >
+                              时长 {formatDurationLabel(rDur)}
+                              {isShortDur && durPct !== null ? ` · 偏短(${durPct}%)` : ''}
+                            </span>
+                          ) : (
+                            <span className="font-mono opacity-55 whitespace-nowrap">
+                              时长 待检测
+                            </span>
+                          )}
+                        </div>
+                        <div className="shrink-0 flex items-center gap-1 font-mono opacity-75 uppercase">
+                          {r.videoSpec?.qualityLabel && <span>{r.videoSpec.qualityLabel}</span>}
+                          <span>{r.streamType}</span>
+                        </div>
                       </div>
                     </button>
                   );
