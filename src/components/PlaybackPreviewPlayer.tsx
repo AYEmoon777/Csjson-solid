@@ -2724,6 +2724,19 @@ export const PlaybackPreviewPlayer = forwardRef<
     setRetryNonce((n) => n + 1);
   };
 
+  const handleRetryFromStart = () => {
+    lastPlayedPosMsRef.current = 0;
+    lastReportedPosSecRef.current = 0;
+    initialSeekSecondsRef.current = 0;
+    appliedSeekKeyRef.current = `${src}::0`;
+    setNativePosMs(0);
+    setWebPosSec(0);
+    setLoadingSlowHint(false);
+    setErrorMsg(null);
+    setStatus('loading');
+    setRetryNonce((n) => n + 1);
+  };
+
   useEffect(() => {
     if (
       typeof initialSeekSeconds !== 'number' ||
@@ -6298,6 +6311,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                   提示：大幅拖动进度条或单个分片传输中断时可能触发解析异常，点击下方重试将自动从上次进度继续播放。
                 </div>
               )}
+              {/416|OUT_OF_RANGE/i.test(errorMsg) && (
+                <div className="text-[11px] text-amber-200/85 leading-snug">
+                  提示：HTTP 416 表示请求的续播/拖动位置超出了当前直链的可访问字节范围（常见于续播时间接近片尾，或网盘 CDN 分段缓存截断/直链已过期）。建议先点「从头播放 (0:00)」或「重新抓流」。
+                </div>
+              )}
               {!isFloating && (
                 <div className="space-y-1">
                   <div
@@ -6345,6 +6363,17 @@ export const PlaybackPreviewPlayer = forwardRef<
                     ? `从 ${formatDurationMs(lastPlayedPosMsRef.current)} 继续重试`
                     : '重试播放'}
                 </button>
+                {lastPlayedPosMsRef.current > 5000 && (
+                  <button
+                    type="button"
+                    data-testid="error-retry-from-start-btn"
+                    onClick={handleRetryFromStart}
+                    className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-amber-400/35 px-2.5 py-1.5 text-[11px] font-medium text-amber-200"
+                  >
+                    <Play className="h-3 w-3" />
+                    从头播放 (0:00)
+                  </button>
+                )}
                 {(isNativeLocalProxyAvailable() || useSingleNativeEngine || nativeFloatingPipAvailable) &&
                   /^https?:\/\//i.test(displayStreamUrl) && (
                     <button

@@ -1064,6 +1064,8 @@ public class FloatingPipService extends Service {
     private volatile String lastProxyTrace = "";
     private volatile boolean playlistHasAes128 = false;
     private volatile boolean hasPlayedSuccessfully = false;
+    private volatile boolean lastStartUsedResumeSeek = false;
+    private volatile boolean didAutoReset416ToStart = false;
     private int midPlaybackRecoveryCount = 0;
     private long lastRecoveryAtMs = 0L;
     private Runnable pendingSeekRunnable = null;
@@ -1410,6 +1412,8 @@ public class FloatingPipService extends Service {
             lastProxyTrace = "";
             playlistHasAes128 = false;
             hasPlayedSuccessfully = false;
+            lastStartUsedResumeSeek = false;
+            didAutoReset416ToStart = false;
             midPlaybackRecoveryCount = 0;
             lastRecoveryAtMs = 0L;
             liveWindowRetried = false;
@@ -2607,10 +2611,22 @@ public class FloatingPipService extends Service {
 
             if (status < 200 || status >= 400) {
                 boolean isCfBlock = (status == 403 || status == 503) && looksLikeCloudflareBlock(conn);
-                lastProxyError = isCfBlock
-                        ? "CDN/Cloudflare 拦截直连 (HTTP " + status + ")"
-                        : "CDN HTTP " + status;
-                lastProxyTrace = (triedAllModes ? status + "(m0-6)@" : status + "@") + fileName;
+                if (status == 416) {
+                    String respCr = conn.getHeaderField("Content-Range");
+                    String reqRangeLabel = (effectiveRange != null && !effectiveRange.trim().isEmpty())
+                            ? effectiveRange.trim()
+                            : "none";
+                    String respCrLabel = (respCr != null && !respCr.trim().isEmpty())
+                            ? respCr.trim()
+                            : "none";
+                    lastProxyError = "CDN HTTP 416（请求位置超出当前直链可访问范围）";
+                    lastProxyTrace = "416[" + reqRangeLabel + "|" + respCrLabel + "]@" + fileName;
+                } else {
+                    lastProxyError = isCfBlock
+                            ? "CDN/Cloudflare 拦截直连 (HTTP " + status + ")"
+                            : "CDN HTTP " + status;
+                    lastProxyTrace = (triedAllModes ? status + "(m0-6)@" : status + "@") + fileName;
+                }
                 writeSimpleError(out, status >= 400 ? status : 502, "Upstream HTTP " + status);
                 return;
             }
@@ -3047,6 +3063,9 @@ public class FloatingPipService extends Service {
             InputStream chunkIn = null;
             try {
                 if (chunkRes.status == 416) {
+                    String respCr = chunkConn.getHeaderField("Content-Range");
+                    lastProxyError = "CDN HTTP 416（并发分片超出当前直链可访问范围）";
+                    lastProxyTrace = "p416[" + rangeVal + "|" + (respCr != null ? respCr.trim() : "none") + "]";
                     throw new IOException("Upstream HTTP 416 Range Not Satisfiable");
                 }
                 if (chunkRes.status != 206) {
@@ -5437,6 +5456,30 @@ public class FloatingPipService extends Service {
 
                     // Smooth mid-playback auto-recovery for single corrupted TS segment or post-seek transient glitches
                     int errCode = error != null ? error.errorCode : 0;
+                    boolean isRange416Error =
+                            errCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                                    || (lastProxyError != null && lastProxyError.contains("416"));
+                    if (isRange416Error && lastStartUsedResumeSeek && !hasPlayedSuccessfully && !didAutoReset416ToStart) {
+                        didAutoReset416ToStart = true;
+                        lastStartUsedResumeSeek = false;
+                        lastProxyError = "";
+                        lastProxyTrace = "";
+                        seekGuardTargetMs = 0L;
+                        seekGuardUntilMs = 0L;
+                        sLastPositionMs = 0L;
+                        mainHandler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (exoPlayer == player && sRunning) {
+                                    sLastError = "";
+                                    player.seekTo(0L);
+                                    player.prepare();
+                                    player.setPlayWhenReady(true);
+                                }
+                            }
+                        }, 200L);
+                        return;
+                    }
                     boolean isRecoverableMidStream = hasPlayedSuccessfully && (
                             errCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
                                     || errCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
@@ -5545,11 +5588,14 @@ public class FloatingPipService extends Service {
             exoPlayer = player;
             player.setMediaSource(mediaSource);
             if (pendingSeekMs > 0L) {
+                lastStartUsedResumeSeek = true;
                 seekGuardTargetMs = pendingSeekMs;
                 seekGuardUntilMs = System.currentTimeMillis() + 2000L;
                 sLastPositionMs = pendingSeekMs;
                 player.seekTo(pendingSeekMs);
                 pendingSeekMs = 0L;
+            } else {
+                lastStartUsedResumeSeek = false;
             }
             player.setPlayWhenReady(true);
             player.prepare();

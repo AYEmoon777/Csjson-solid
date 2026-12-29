@@ -136,6 +136,8 @@ test('Android Java media proxies & ExoPlayer include MPEG-TS magic sniffing, CBR
   assert.match(pipServiceSrc, /streamProgressiveParallel/);
   assert.match(pipServiceSrc, /fetchProgressiveRangeChunkWithRetry/);
   assert.match(pipServiceSrc, /PROGRESSIVE_PARALLEL_WINDOW_SLOTS = 5/);
+  assert.match(pipServiceSrc, /didAutoReset416ToStart/);
+  assert.match(pipServiceSrc, /CDN HTTP 416/);
 
   const pluginSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/NativeBrowserPlugin.java'),
