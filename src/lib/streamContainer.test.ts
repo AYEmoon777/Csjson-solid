@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   buildWebViewDecodeErrorMessage,
+  detectMp4CodecHintsFromHeader,
   formatContainerDisplayLabel,
   formatHumanFileSize,
   isWebViewUnsupportedContainer,
@@ -108,6 +109,9 @@ test('Android Java media proxies & ExoPlayer include MPEG-TS magic sniffing, CBR
   assert.match(localProxySrc, /sniffMediaContainer/);
   assert.match(localProxySrc, /\(buf\[0\] & 0xFF\) == 0x47 && \(buf\[188\] & 0xFF\) == 0x47/);
   assert.match(localProxySrc, /video\/mp2t/);
+  assert.match(localProxySrc, /streamProgressiveParallel/);
+  assert.match(localProxySrc, /fetchRangeChunkWithRetry/);
+  assert.match(localProxySrc, /PARALLEL_WINDOW_SLOTS = 5/);
 
   const pipServiceSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/FloatingPipService.java'),
@@ -129,6 +133,9 @@ test('Android Java media proxies & ExoPlayer include MPEG-TS magic sniffing, CBR
   assert.match(pipServiceSrc, /public static boolean isBuffering\(\)/);
   assert.match(pipServiceSrc, /import android\.net\.Uri;/);
   assert.match(pipServiceSrc, /import androidx\.media3\.extractor\.ts\.TsExtractor;/);
+  assert.match(pipServiceSrc, /streamProgressiveParallel/);
+  assert.match(pipServiceSrc, /fetchProgressiveRangeChunkWithRetry/);
+  assert.match(pipServiceSrc, /PROGRESSIVE_PARALLEL_WINDOW_SLOTS = 5/);
 
   const pluginSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/NativeBrowserPlugin.java'),
@@ -205,4 +212,36 @@ test('MPEG-TS 33-bit PES PTS decoding and 188-byte piecewise seek interpolation 
   assert.equal(pos2h % 188, 0);
   assert.ok(pos2h > 6_000_000_000 && pos2h < maxAligned);
 });
+
+test('detectMp4CodecHintsFromHeader extracts moov byte size and detects HEVC / AC3 codecs within 4KB head', () => {
+  // Simulate PikPak 5.86GB original MP4 header: 28-byte ftyp + 17,531,691-byte moov containing hvc1 at ~offset 464
+  const buf = new Uint8Array(4096);
+  const view = new DataView(buf.buffer);
+  view.setUint32(0, 28, false); // ftyp size
+  buf.set([0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d], 4); // ftypisom
+  view.setUint32(28, 17_531_691, false); // 16.72 MiB moov
+  buf.set([0x6d, 0x6f, 0x6f, 0x76], 32); // moov
+  buf.set([0x68, 0x76, 0x63, 0x31], 464); // hvc1 sample entry
+
+  const hevcHints = detectMp4CodecHintsFromHeader(buf);
+  assert.equal(hevcHints.hasHevc, true);
+  assert.equal(hevcHints.hasUnsupportedAudio, false);
+  assert.equal(hevcHints.moovBytes, 17_531_691);
+
+  // Small H.264 + AC-3 MP4
+  const ac3Buf = new Uint8Array(512);
+  const ac3View = new DataView(ac3Buf.buffer);
+  ac3View.setUint32(0, 24, false);
+  ac3Buf.set([0x66, 0x74, 0x79, 0x70], 4);
+  ac3View.setUint32(24, 512_000, false);
+  ac3Buf.set([0x6d, 0x6f, 0x6f, 0x76], 28);
+  ac3Buf.set([0x61, 0x76, 0x63, 0x31], 120);
+  ac3Buf.set([0x61, 0x63, 0x2d, 0x33], 240); // ac-3
+
+  const ac3Hints = detectMp4CodecHintsFromHeader(ac3Buf);
+  assert.equal(ac3Hints.hasHevc, false);
+  assert.equal(ac3Hints.hasUnsupportedAudio, true);
+  assert.equal(ac3Hints.moovBytes, 512_000);
+});
+
 

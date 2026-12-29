@@ -19,16 +19,23 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Lightweight loopback HTTP/1.1 streaming proxy (127.0.0.1 only) for progressive
  * video playback (MP4/WebM/MOV/download endpoints) and <canvas> frame slicing inside
  * Android WebView. Injects Referer/Origin/User-Agent/Cookie, follows redirects,
  * streams HTTP 206 Range responses without buffering whole files in RAM, routes
- * upstream requests through ProxyRouter (SOCKS5), and adds CORS headers so
+ * upstream requests through ProxyRouter (SOCKS5), accelerates large progressive
+ * streams with a bounded 3-worker sliding Range window, and adds CORS headers so
  * cross-origin frame capture and Web Audio tapping work seamlessly.
  */
 public final class LocalMediaProxy {
@@ -36,9 +43,16 @@ public final class LocalMediaProxy {
     private static final int MAX_ENTRIES = 64;
     private static final int MAX_REDIRECTS = 6;
     private static final int CONNECT_TIMEOUT_MS = 12000;
-    private static final int READ_TIMEOUT_MS = 25000;
+    private static final int READ_TIMEOUT_MS = 40000;
     private static final int STREAM_BUFFER_SIZE = 65536;
     private static final int MAX_REQUEST_HEADER_BYTES = 32768;
+    private static final long PARALLEL_MIN_BYTES = 4L * 1024L * 1024L;
+    private static final int PARALLEL_CHUNK_SIZE = 512 * 1024;
+    private static final int PARALLEL_WORKERS = 3;
+    private static final int PARALLEL_WINDOW_SLOTS = 5;
+    private static final int PARALLEL_CHUNK_MAX_RETRIES = 2;
+    private static final Pattern CONTENT_RANGE_PATTERN =
+            Pattern.compile("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
 
     private static final LocalMediaProxy INSTANCE = new LocalMediaProxy();
 
@@ -307,7 +321,6 @@ public final class LocalMediaProxy {
 
                 conn.setRequestProperty("Accept", "*/*");
                 conn.setRequestProperty("Accept-Encoding", "identity");
-                conn.setRequestProperty("Connection", "close");
                 if (!entry.userAgent.isEmpty()) {
                     conn.setRequestProperty("User-Agent", entry.userAgent);
                 }
@@ -355,9 +368,18 @@ public final class LocalMediaProxy {
             String contentRange = sanitizeHeaderValue(conn.getHeaderField("Content-Range"));
             String acceptRanges = sanitizeHeaderValue(conn.getHeaderField("Accept-Ranges"));
             String contentLength = sanitizeHeaderValue(conn.getHeaderField("Content-Length"));
-            if (contentLength.isEmpty()) {
-                int cl = conn.getContentLength();
-                if (cl >= 0) contentLength = String.valueOf(cl);
+            long parsedContentLength = -1L;
+            if (!contentLength.isEmpty()) {
+                try {
+                    parsedContentLength = Long.parseLong(contentLength);
+                } catch (NumberFormatException ignored) {}
+            }
+            if (parsedContentLength < 0L) {
+                long clLong = getContentLengthCompat(conn);
+                if (clLong >= 0L) {
+                    parsedContentLength = clLong;
+                    contentLength = String.valueOf(clLong);
+                }
             }
 
             byte[] sniffPeek = null;
@@ -429,6 +451,27 @@ public final class LocalMediaProxy {
             }
 
             if (upstreamIn != null) {
+                long[] span = resolveParallelByteSpan(statusCode, contentRange, acceptRanges, parsedContentLength);
+                if (span != null) {
+                    long streamStart = span[0] + sniffPeekLen;
+                    long streamEnd = span[1];
+                    long remaining = streamEnd - streamStart + 1L;
+                    if (remaining >= PARALLEL_MIN_BYTES && executor != null && !executor.isShutdown()) {
+                        streamProgressiveParallel(
+                                currentUrl,
+                                initialHost,
+                                entry,
+                                upstreamIn,
+                                conn,
+                                streamStart,
+                                streamEnd,
+                                out
+                        );
+                        upstreamIn = null;
+                        conn = null;
+                        return;
+                    }
+                }
                 byte[] buf = new byte[STREAM_BUFFER_SIZE];
                 int n;
                 while ((n = upstreamIn.read(buf)) != -1) {
@@ -453,6 +496,316 @@ public final class LocalMediaProxy {
             }
             safeClose(client);
         }
+    }
+
+    private static long getContentLengthCompat(HttpURLConnection conn) {
+        String raw = conn.getHeaderField("Content-Length");
+        if (raw != null && !raw.trim().isEmpty()) {
+            try {
+                return Long.parseLong(raw.trim());
+            } catch (NumberFormatException ignored) {}
+        }
+        return conn.getContentLength();
+    }
+
+    private static long[] resolveParallelByteSpan(
+            int statusCode,
+            String contentRange,
+            String acceptRanges,
+            long contentLength
+    ) {
+        if (statusCode == 206 && contentRange != null && !contentRange.isEmpty()) {
+            Matcher m = CONTENT_RANGE_PATTERN.matcher(contentRange.trim());
+            if (m.find()) {
+                try {
+                    long start = Long.parseLong(m.group(1));
+                    long end = Long.parseLong(m.group(2));
+                    if (end >= start && (end - start + 1L) >= PARALLEL_MIN_BYTES) {
+                        return new long[]{start, end};
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        if (statusCode == 200
+                && contentLength >= PARALLEL_MIN_BYTES
+                && acceptRanges != null
+                && acceptRanges.toLowerCase(Locale.ROOT).contains("bytes")) {
+            return new long[]{0L, contentLength - 1L};
+        }
+        return null;
+    }
+
+    private void streamProgressiveParallel(
+            final String finalUrl,
+            final String initialHost,
+            final ProxyEntry entry,
+            final InputStream firstConnIn,
+            final HttpURLConnection firstConn,
+            final long streamStart,
+            final long streamEnd,
+            final OutputStream out
+    ) throws IOException {
+        final long totalBytes = streamEnd - streamStart + 1L;
+        final long totalChunksLong = (totalBytes + PARALLEL_CHUNK_SIZE - 1L) / PARALLEL_CHUNK_SIZE;
+        final int totalChunks = (int) Math.min(Integer.MAX_VALUE, totalChunksLong);
+        final ConcurrentHashMap<Integer, byte[]> readyChunks = new ConcurrentHashMap<>();
+        final Object windowLock = new Object();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicLong writeCursorChunk = new AtomicLong(0L);
+        final AtomicLong nextFetchChunk = new AtomicLong(1L);
+        final AtomicReference<IOException> workerError = new AtomicReference<>(null);
+
+        final Runnable workerTask = new Runnable() {
+            @Override
+            public void run() {
+                while (!cancelled.get()) {
+                    long cursorNow = writeCursorChunk.get();
+                    long idxLong = nextFetchChunk.get();
+                    if (idxLong >= totalChunks) {
+                        return;
+                    }
+                    if (idxLong >= cursorNow + PARALLEL_WINDOW_SLOTS) {
+                        synchronized (windowLock) {
+                            while (!cancelled.get() && nextFetchChunk.get() >= writeCursorChunk.get() + PARALLEL_WINDOW_SLOTS) {
+                                try {
+                                    windowLock.wait(250);
+                                } catch (InterruptedException ignored) {
+                                    return;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (!nextFetchChunk.compareAndSet(idxLong, idxLong + 1L)) {
+                        continue;
+                    }
+                    int idx = (int) idxLong;
+                    long chunkStart = streamStart + idxLong * (long) PARALLEL_CHUNK_SIZE;
+                    long chunkEnd = Math.min(streamEnd, chunkStart + PARALLEL_CHUNK_SIZE - 1L);
+                    int expectedLen = (int) (chunkEnd - chunkStart + 1L);
+                    try {
+                        byte[] data = fetchRangeChunkWithRetry(
+                                finalUrl,
+                                initialHost,
+                                entry,
+                                chunkStart,
+                                chunkEnd,
+                                expectedLen,
+                                cancelled
+                        );
+                        if (cancelled.get()) {
+                            return;
+                        }
+                        readyChunks.put(idx, data);
+                        synchronized (windowLock) {
+                            windowLock.notifyAll();
+                        }
+                    } catch (IOException ex) {
+                        workerError.compareAndSet(null, ex);
+                        cancelled.set(true);
+                        synchronized (windowLock) {
+                            windowLock.notifyAll();
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+
+        ExecutorService pool = executor;
+        if (totalChunks > 1 && pool != null && !pool.isShutdown()) {
+            int workerCount = Math.min(PARALLEL_WORKERS, totalChunks - 1);
+            for (int w = 0; w < workerCount; w++) {
+                pool.submit(workerTask);
+            }
+        }
+
+        // Stream chunk 0 directly from the already-opened upstream socket while workers prefetch chunks 1..4
+        try {
+            long firstChunkEnd = Math.min(streamEnd, streamStart + PARALLEL_CHUNK_SIZE - 1L);
+            int firstTarget = (int) (firstChunkEnd - streamStart + 1L);
+            byte[] buf = new byte[STREAM_BUFFER_SIZE];
+            int firstDone = 0;
+            try {
+                while (firstDone < firstTarget && !cancelled.get()) {
+                    int want = Math.min(buf.length, firstTarget - firstDone);
+                    int n = firstConnIn.read(buf, 0, want);
+                    if (n < 0) break;
+                    if (n > 0) {
+                        out.write(buf, 0, n);
+                        firstDone += n;
+                    }
+                }
+            } catch (IOException firstErr) {
+                if (firstDone == 0 && cancelled.get()) {
+                    throw firstErr;
+                }
+            } finally {
+                try {
+                    firstConnIn.close();
+                } catch (Exception ignored) {}
+                try {
+                    firstConn.disconnect();
+                } catch (Exception ignored) {}
+            }
+
+            if (!cancelled.get() && firstDone < firstTarget) {
+                byte[] rem = fetchRangeChunkWithRetry(
+                        finalUrl,
+                        initialHost,
+                        entry,
+                        streamStart + firstDone,
+                        firstChunkEnd,
+                        firstTarget - firstDone,
+                        cancelled
+                );
+                out.write(rem);
+            }
+            out.flush();
+            writeCursorChunk.set(1L);
+            synchronized (windowLock) {
+                windowLock.notifyAll();
+            }
+
+            for (int chunkIdx = 1; chunkIdx < totalChunks; chunkIdx++) {
+                if (cancelled.get()) {
+                    IOException err = workerError.get();
+                    throw (err != null ? err : new IOException("Parallel stream cancelled"));
+                }
+                byte[] chunkData = readyChunks.remove(chunkIdx);
+                while (chunkData == null) {
+                    if (cancelled.get()) {
+                        IOException err = workerError.get();
+                        throw (err != null ? err : new IOException("Parallel stream cancelled"));
+                    }
+                    synchronized (windowLock) {
+                        chunkData = readyChunks.remove(chunkIdx);
+                        if (chunkData == null && !cancelled.get()) {
+                            try {
+                                windowLock.wait(250);
+                            } catch (InterruptedException ie) {
+                                throw new IOException("Interrupted waiting for chunk " + chunkIdx, ie);
+                            }
+                            chunkData = readyChunks.remove(chunkIdx);
+                        }
+                    }
+                }
+                out.write(chunkData);
+                writeCursorChunk.set((long) chunkIdx + 1L);
+                synchronized (windowLock) {
+                    windowLock.notifyAll();
+                }
+            }
+            out.flush();
+        } finally {
+            cancelled.set(true);
+            synchronized (windowLock) {
+                windowLock.notifyAll();
+            }
+            readyChunks.clear();
+        }
+    }
+
+    private static byte[] fetchRangeChunkWithRetry(
+            String finalUrl,
+            String initialHost,
+            ProxyEntry entry,
+            long startByte,
+            long endByte,
+            int expectedLen,
+            AtomicBoolean cancelled
+    ) throws IOException {
+        IOException lastErr = null;
+        for (int attempt = 0; attempt <= PARALLEL_CHUNK_MAX_RETRIES; attempt++) {
+            if (cancelled.get()) {
+                throw new IOException("Cancelled");
+            }
+            HttpURLConnection chunkConn = null;
+            InputStream chunkIn = null;
+            try {
+                String targetUrl = finalUrl;
+                int code = 0;
+                for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                    if (!isAllowedRemoteHttpUrl(targetUrl)) {
+                        throw new IOException("Blocked redirect target");
+                    }
+                    URL u = new URL(targetUrl);
+                    chunkConn = ProxyRouter.openConnection(u, entry.useProxy);
+                    chunkConn.setInstanceFollowRedirects(false);
+                    chunkConn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                    chunkConn.setReadTimeout(READ_TIMEOUT_MS);
+                    chunkConn.setUseCaches(false);
+                    chunkConn.setRequestMethod("GET");
+                    chunkConn.setRequestProperty("Accept", "*/*");
+                    chunkConn.setRequestProperty("Accept-Encoding", "identity");
+                    if (!entry.userAgent.isEmpty()) {
+                        chunkConn.setRequestProperty("User-Agent", entry.userAgent);
+                    }
+                    if (!entry.referer.isEmpty()) {
+                        chunkConn.setRequestProperty("Referer", entry.referer);
+                    }
+                    if (!entry.origin.isEmpty()) {
+                        chunkConn.setRequestProperty("Origin", entry.origin);
+                    }
+                    if (!entry.cookie.isEmpty() && shouldSendCookieToHost(initialHost, extractHostLower(targetUrl))) {
+                        chunkConn.setRequestProperty("Cookie", entry.cookie);
+                    }
+                    chunkConn.setRequestProperty("Range", "bytes=" + startByte + "-" + endByte);
+
+                    code = chunkConn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = chunkConn.getHeaderField("Location");
+                        chunkConn.disconnect();
+                        chunkConn = null;
+                        if (loc == null || loc.trim().isEmpty()) {
+                            throw new IOException("Redirect missing Location");
+                        }
+                        targetUrl = new URL(u, loc.trim()).toString();
+                        continue;
+                    }
+                    break;
+                }
+                if (chunkConn == null || code != 206) {
+                    throw new IOException("Expected HTTP 206 for Range chunk, got " + code);
+                }
+                chunkIn = chunkConn.getInputStream();
+                byte[] outBuf = new byte[expectedLen];
+                int readTotal = 0;
+                while (readTotal < expectedLen) {
+                    if (cancelled.get()) {
+                        throw new IOException("Cancelled");
+                    }
+                    int r = chunkIn.read(outBuf, readTotal, expectedLen - readTotal);
+                    if (r < 0) {
+                        throw new IOException("Truncated Range chunk (" + readTotal + "/" + expectedLen + ")");
+                    }
+                    readTotal += r;
+                }
+                return outBuf;
+            } catch (IOException ex) {
+                lastErr = ex;
+                if (cancelled.get() || attempt >= PARALLEL_CHUNK_MAX_RETRIES) {
+                    break;
+                }
+                try {
+                    Thread.sleep(150L * (attempt + 1));
+                } catch (InterruptedException ie) {
+                    throw ex;
+                }
+            } finally {
+                if (chunkIn != null) {
+                    try {
+                        chunkIn.close();
+                    } catch (Exception ignored) {}
+                }
+                if (chunkConn != null) {
+                    try {
+                        chunkConn.disconnect();
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+        throw (lastErr != null ? lastErr : new IOException("Range chunk fetch failed"));
     }
 
     private static String readHttpHeaderBlock(InputStream in) throws IOException {

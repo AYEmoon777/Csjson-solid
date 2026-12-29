@@ -12,6 +12,9 @@ export interface StreamContainerProbeResult {
   container: StreamContainerType;
   contentType: string;
   totalSizeBytes: number | null;
+  hasHevc?: boolean;
+  hasUnsupportedAudio?: boolean;
+  moovBytes?: number | null;
 }
 
 /**
@@ -121,6 +124,76 @@ export function sniffContainerFromBytes(bytes: Uint8Array): StreamContainerType 
 }
 
 /**
+ * Inspects the opening bytes (typically 4 KB) of an ISO BMFF / MP4 stream to detect
+ * HEVC (`hvc1` / `hev1`), WebView-unsupported audio (`ac-3` / `ec-3` / `dtsc` / `dtsx`),
+ * and the top-level `moov` index table size (often 10-20 MB on multi-GB movies).
+ */
+export function detectMp4CodecHintsFromHeader(bytes: Uint8Array): {
+  hasHevc: boolean;
+  hasUnsupportedAudio: boolean;
+  moovBytes: number | null;
+} {
+  const len = bytes.byteLength;
+  if (len < 16) {
+    return { hasHevc: false, hasUnsupportedAudio: false, moovBytes: null };
+  }
+
+  let moovBytes: number | null = null;
+  let offset = 0;
+  let boxCount = 0;
+  while (offset + 8 <= len && boxCount < 12) {
+    boxCount++;
+    const size32 =
+      ((bytes[offset] << 24) >>> 0) +
+      (bytes[offset + 1] << 16) +
+      (bytes[offset + 2] << 8) +
+      bytes[offset + 3];
+    const type = String.fromCharCode(
+      bytes[offset + 4],
+      bytes[offset + 5],
+      bytes[offset + 6],
+      bytes[offset + 7]
+    );
+    let boxSize = size32;
+    if (size32 === 1 && offset + 16 <= len) {
+      const hi =
+        ((bytes[offset + 8] << 24) >>> 0) +
+        (bytes[offset + 9] << 16) +
+        (bytes[offset + 10] << 8) +
+        bytes[offset + 11];
+      const lo =
+        ((bytes[offset + 12] << 24) >>> 0) +
+        (bytes[offset + 13] << 16) +
+        (bytes[offset + 14] << 8) +
+        bytes[offset + 15];
+      boxSize = hi * 4294967296 + lo;
+    }
+    if (type === 'moov' && Number.isFinite(boxSize) && boxSize > 0) {
+      moovBytes = boxSize;
+      break;
+    }
+    if (!Number.isFinite(boxSize) || boxSize < 8) break;
+    offset += boxSize;
+  }
+
+  let ascii = '';
+  const scanLen = Math.min(len, 4096);
+  for (let i = 0; i < scanLen; i++) {
+    const ch = bytes[i];
+    ascii += ch >= 32 && ch <= 126 ? String.fromCharCode(ch) : ' ';
+  }
+  const hasHevc = ascii.includes('hvc1') || ascii.includes('hev1') || ascii.includes('hvcC');
+  const hasUnsupportedAudio =
+    ascii.includes('ac-3') ||
+    ascii.includes('ec-3') ||
+    ascii.includes('dtsc') ||
+    ascii.includes('dtsx') ||
+    ascii.includes('mlpa');
+
+  return { hasHevc, hasUnsupportedAudio, moovBytes };
+}
+
+/**
  * Returns true for container formats that Android WebView HTML5 <video> cannot demux natively
  * and that should automatically route through the built-in Media3 ExoPlayer hardware engine.
  */
@@ -131,7 +204,7 @@ export function isWebViewUnsupportedContainer(container: StreamContainerType): b
 /**
  * Identifies URLs whose real container often differs from ".mp4" (e.g. PikPak category=transcoded
  * raw MPEG-TS + HEVC served as application/octet-stream, extensionless cloud-drive downloads,
- * or explicit .mkv/.ts/.flv/.avi links) so we can fast-probe the first 512 bytes over loopback.
+ * or explicit .mkv/.ts/.flv/.avi links) so we can fast-probe the opening bytes over loopback.
  */
 export function shouldProactivelySniffStreamContainer(url: string): boolean {
   const raw = (url || '').trim();
@@ -199,24 +272,25 @@ export function buildWebViewDecodeErrorMessage(
     return `检测到 ${label} 封装视频流（浏览器内核不支持该封装/HEVC 编码），请开启悬浮窗权限使用内置 ExoPlayer 硬解，或复制到 MX/VLC 播放`;
   }
   if (errCode === 2) {
-    return '视频网络加载失败（代理通道或直链连接中断），请重试或切换线路';
+    return '视频网络加载失败（代理通道较慢或连接中断，可切换直连或重试）';
   }
   if (errCode === 3) {
     return '视频解码失败（可能为 HEVC/H.265 或 AC3 编码），建议切换内置 ExoPlayer 硬解或外置播放器';
   }
   if (errCode === 4) {
-    return '内置浏览器内核无法打开该视频流（可能为 MPEG-TS/HEVC 封装、链接已过期或需 Referer），请切换内置硬解或重试';
+    return '内置浏览器内核无法打开该视频流（可能为 HEVC 编码、超大索引或链路超时），请切换内置硬解或切换直连重试';
   }
-  return '内置播放器无法直接解码该视频地址（可能需要硬件解码或 Referer），请切换内置硬解或使用外置播放器';
+  return '内置播放器无法直接解码该视频地址（可能需要硬件解码或切换直连），请切换内置硬解或重试';
 }
 
 /**
- * Performs a tiny 512-byte Range probe against the local 127.0.0.1 streaming proxy
- * to inspect X-SF-Detected-Container, Content-Type, Content-Range total size, and magic bytes.
+ * Performs a 4 KB Range probe against the local 127.0.0.1 streaming proxy
+ * to inspect X-SF-Detected-Container, Content-Type, Content-Range total size,
+ * magic bytes, and MP4 HEVC/moov index hints in a single RTT.
  */
 export async function probeLoopbackStreamContainer(
   proxyUrl: string,
-  timeoutMs = 3500
+  timeoutMs = 4500
 ): Promise<StreamContainerProbeResult | null> {
   if (!proxyUrl || !/^http:\/\/127\.0\.0\.1:\d+\//i.test(proxyUrl)) {
     return null;
@@ -229,7 +303,7 @@ export async function probeLoopbackStreamContainer(
   try {
     const res = await fetch(proxyUrl, {
       method: 'GET',
-      headers: { Range: 'bytes=0-511' },
+      headers: { Range: 'bytes=0-4095' },
       cache: 'no-store',
       ...(ac ? { signal: ac.signal } : {}),
     });
@@ -246,17 +320,33 @@ export async function probeLoopbackStreamContainer(
       })();
 
     let container = parseDetectedContainerHeader(headerContainer, contentType);
-    if (container === 'unknown') {
+    let hasHevc = false;
+    let hasUnsupportedAudio = false;
+    let moovBytes: number | null = null;
+
+    if (container === 'unknown' || container === 'mp4') {
       const buf = await res.arrayBuffer();
-      container = sniffContainerFromBytes(new Uint8Array(buf));
+      const u8 = new Uint8Array(buf);
+      if (container === 'unknown') {
+        container = sniffContainerFromBytes(u8);
+      }
+      if (container === 'mp4') {
+        const hints = detectMp4CodecHintsFromHeader(u8);
+        hasHevc = hints.hasHevc;
+        hasUnsupportedAudio = hints.hasUnsupportedAudio;
+        moovBytes = hints.moovBytes;
+      }
     } else {
-      // Cancel body download immediately when header already gave the exact container
+      // Cancel body download immediately for non-MP4 streams when header gave exact container
       void res.body?.cancel?.().catch(() => {});
     }
     return {
       container,
       contentType,
       totalSizeBytes,
+      hasHevc,
+      hasUnsupportedAudio,
+      moovBytes,
     };
   } catch {
     return null;

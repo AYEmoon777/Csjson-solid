@@ -718,6 +718,12 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [forceNativeExoFallback, setForceNativeExoFallback] = useState(false);
   const [detectedContainer, setDetectedContainer] = useState<StreamContainerType>('unknown');
   const [detectedFileSizeBytes, setDetectedFileSizeBytes] = useState<number | null>(null);
+  const [detectedHevc, setDetectedHevc] = useState(false);
+  const [detectedMoovBytes, setDetectedMoovBytes] = useState<number | null>(null);
+  const [proxyOverride, setProxyOverride] = useState<'auto' | 'direct' | 'proxy'>('auto');
+  const [loadingSlowHint, setLoadingSlowHint] = useState(false);
+  const effectiveUseProxy =
+    proxyOverride === 'auto' ? useProxy !== false : proxyOverride === 'proxy';
   const nativeAutoFallbackTriedRef = useRef<string>('');
   const pendingAutoExoAfterPermRef = useRef(false);
   const prevFallbackUrlRef = useRef<string>(displayStreamUrl);
@@ -732,6 +738,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     setForceNativeExoFallback(false);
     setDetectedContainer('unknown');
     setDetectedFileSizeBytes(null);
+    setDetectedHevc(false);
+    setDetectedMoovBytes(null);
+    setProxyOverride('auto');
+    setLoadingSlowHint(false);
   }, [displayStreamUrl]);
 
   const nativeHttpAvailable = Boolean(getNativeHttpClient());
@@ -2002,7 +2012,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         mode: 'docked',
         allowDockMode: true,
         dockRect: rect,
-        useProxy,
+        useProxy: effectiveUseProxy,
       });
       if (cancelled) return;
       if (res.needsPermission) {
@@ -2242,7 +2252,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       void stopNativeFloatingPip();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, useProxy]);
+  }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, effectiveUseProxy]);
 
   // Keep docked native ExoPlayer alpha & visibility synced immediately when controls/scrub/seek/buffering state changes
   useEffect(() => {
@@ -2395,6 +2405,12 @@ export const PlaybackPreviewPlayer = forwardRef<
               if (probe.totalSizeBytes) {
                 setDetectedFileSizeBytes(probe.totalSizeBytes);
               }
+              if (probe.hasHevc) {
+                setDetectedHevc(true);
+              }
+              if (probe.moovBytes) {
+                setDetectedMoovBytes(probe.moovBytes);
+              }
             }
           }
           if (cancelled) return;
@@ -2436,16 +2452,32 @@ export const PlaybackPreviewPlayer = forwardRef<
           if (probe.totalSizeBytes) {
             setDetectedFileSizeBytes(probe.totalSizeBytes);
           }
-          if (isWebViewUnsupportedContainer(probe.container)) {
+          if (probe.hasHevc) {
+            setDetectedHevc(true);
+          }
+          if (probe.moovBytes) {
+            setDetectedMoovBytes(probe.moovBytes);
+          }
+          const shouldPreferNativeExo =
+            isWebViewUnsupportedContainer(probe.container) ||
+            (probe.container === 'mp4' &&
+              (Boolean(probe.hasUnsupportedAudio) ||
+                (Boolean(probe.hasHevc) &&
+                  (video.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') === '' ||
+                    (probe.moovBytes ?? 0) >= 6 * 1024 * 1024 ||
+                    (probe.totalSizeBytes ?? 0) >= 1.2 * 1024 * 1024 * 1024))));
+          if (shouldPreferNativeExo) {
             const attemptKey = `${displayStreamUrl}::${retryNonce}`;
             if (await canAutoPromoteToExoNow()) {
               nativeAutoFallbackTriedRef.current = attemptKey;
               setForceNativeExoFallback(true);
               return;
             }
-            setStatus('error');
-            setErrorMsg(formatNativeVideoError(4, probe.container));
-            return;
+            if (isWebViewUnsupportedContainer(probe.container)) {
+              setStatus('error');
+              setErrorMsg(formatNativeVideoError(4, probe.container));
+              return;
+            }
           }
         }
       }
@@ -2470,7 +2502,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         origin: requestHeaders?.origin,
         userAgent: requestHeaders?.userAgent,
         cookie: requestHeaders?.cookie,
-        useProxy: useProxy !== false,
+        useProxy: effectiveUseProxy,
       });
       if (proxyUrl) {
         return { url: proxyUrl, cors: true };
@@ -2488,7 +2520,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       const CustomLoader = useCapacitorLoader
         ? createCapacitorHlsLoaderClass(requestHeaders, undefined, {
             onRelayActivated: () => setUsingWebViewRelay(true),
-            useProxy,
+            useProxy: effectiveUseProxy,
           })
         : undefined;
       hls = new Hls({
@@ -2665,7 +2697,32 @@ export const PlaybackPreviewPlayer = forwardRef<
         video.load();
       }
     };
-  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, pendingMode, retryNonce, useProxy]);
+  }, [src, streamType, useCapacitorLoader, requestHeaders, useSingleNativeEngine, pendingMode, retryNonce, effectiveUseProxy]);
+
+  const isStalledOrLoading =
+    !pendingMode &&
+    !errorMsg &&
+    (status === 'loading' ||
+      (useSingleNativeEngine && nativeBuffering) ||
+      (!useSingleNativeEngine && isWebBuffering));
+
+  useEffect(() => {
+    if (!isStalledOrLoading) {
+      setLoadingSlowHint(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setLoadingSlowHint(true), 4500);
+    return () => window.clearTimeout(timer);
+  }, [isStalledOrLoading, displayStreamUrl, effectiveUseProxy, retryNonce]);
+
+  const handleToggleProxyRoute = () => {
+    const nextMode: 'direct' | 'proxy' = effectiveUseProxy ? 'direct' : 'proxy';
+    setLoadingSlowHint(false);
+    setErrorMsg(null);
+    setStatus('loading');
+    setProxyOverride(nextMode);
+    setRetryNonce((n) => n + 1);
+  };
 
   useEffect(() => {
     if (
@@ -3965,7 +4022,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         attachShadowMedia: (shadowVideo) => {
           if (isHlsJsStream) {
             const CustomLoader = useCapacitorLoader
-              ? createCapacitorHlsLoaderClass(requestHeaders, undefined, { useProxy })
+              ? createCapacitorHlsLoaderClass(requestHeaders, undefined, { useProxy: effectiveUseProxy })
               : undefined;
             const shadowHls = new Hls({
               enableWorker: false,
@@ -4054,7 +4111,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     streamType,
     useCapacitorLoader,
     requestHeaders,
-    useProxy,
+    effectiveUseProxy,
   ]);
 
   // Apply lip-sync offset, sync strategy, and VAD mode live without tearing down AudioContext or re-decoding segments
@@ -5125,7 +5182,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       mode: 'overlay',
       allowDockMode: false,
       dockRect: computeDockRect(),
-      useProxy,
+      useProxy: effectiveUseProxy,
     });
     if (res.needsPermission) {
       setOverlayHint('开启「显示在其他应用上层」权限并返回后，将自动使用内置 ExoPlayer 硬解播放');
@@ -5281,7 +5338,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         allowDockMode: false,
         dockRect: dockRectNow,
         warmup: true,
-        useProxy,
+        useProxy: effectiveUseProxy,
       });
 
       if (attemptId !== warmupAttemptIdRef.current) return;
@@ -6197,20 +6254,25 @@ export const PlaybackPreviewPlayer = forwardRef<
               <div className="flex items-start justify-between gap-2">
                 <div className="space-y-1 min-w-0">
                   <div className="font-medium leading-snug">{errorMsg}</div>
-                  {(detectedContainer !== 'unknown' || detectedFileSizeBytes) && (
+                  {(detectedContainer !== 'unknown' || detectedFileSizeBytes || detectedHevc || detectedMoovBytes) && (
                     <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
                       {detectedContainer !== 'unknown' && (
                         <span className="inline-flex items-center gap-1 rounded border border-cyan-400/30 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-cyan-200">
                           <Cpu className="h-3 w-3 shrink-0" />
                           <span>
                             {formatContainerDisplayLabel(detectedContainer)}
-                            {detectedContainer === 'mpegts' ? ' · 常见 HEVC/H.265' : ''}
+                            {detectedContainer === 'mpegts' || detectedHevc ? ' · HEVC/H.265' : ''}
                           </span>
                         </span>
                       )}
                       {detectedFileSizeBytes && (
                         <span className="inline-flex items-center rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-slate-300">
                           {formatHumanFileSize(detectedFileSizeBytes)}
+                        </span>
+                      )}
+                      {detectedMoovBytes && detectedMoovBytes >= 2 * 1024 * 1024 && (
+                        <span className="inline-flex items-center rounded border border-amber-400/30 bg-amber-500/15 px-1.5 py-0.5 font-mono text-amber-200">
+                          索引 {formatHumanFileSize(detectedMoovBytes)}
                         </span>
                       )}
                     </div>
@@ -6283,6 +6345,18 @@ export const PlaybackPreviewPlayer = forwardRef<
                     ? `从 ${formatDurationMs(lastPlayedPosMsRef.current)} 继续重试`
                     : '重试播放'}
                 </button>
+                {(isNativeLocalProxyAvailable() || useSingleNativeEngine || nativeFloatingPipAvailable) &&
+                  /^https?:\/\//i.test(displayStreamUrl) && (
+                    <button
+                      type="button"
+                      data-testid="error-toggle-proxy-route-btn"
+                      onClick={handleToggleProxyRoute}
+                      className="inline-flex items-center gap-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600/80 px-2.5 py-1.5 text-[11px] font-medium text-sky-200"
+                    >
+                      <Wifi className="h-3 w-3" />
+                      {effectiveUseProxy ? '直连 CDN 重试' : '改走代理重试'}
+                    </button>
+                  )}
                 {onReSniff && (
                   <button
                     type="button"
@@ -6401,15 +6475,35 @@ export const PlaybackPreviewPlayer = forwardRef<
                       aria-hidden="true"
                       className="pointer-events-none absolute inset-y-0 left-0 w-[48%] animate-sf-skeleton-sweep bg-gradient-to-r from-transparent via-white/[0.08] to-transparent"
                     />
-                    <div className="relative z-10 inline-flex items-center gap-2 rounded-full bg-slate-950/65 backdrop-blur-md border border-white/12 px-3.5 py-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.45)]">
-                      <span className="relative flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                        <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
-                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin" />
-                      </span>
-                      {!isFloating && (
-                        <span className="text-[11px] font-medium tracking-[0.02em] text-white/90 whitespace-nowrap">
-                          正在连接播放内核
+                    <div className="relative z-10 flex flex-col items-center gap-2 px-3">
+                      <div className="inline-flex items-center gap-2 rounded-full bg-slate-950/65 backdrop-blur-md border border-white/12 px-3.5 py-1.5 shadow-[0_8px_28px_rgba(0,0,0,0.45)]">
+                        <span className="relative flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                          <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
+                          <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin" />
                         </span>
+                        {!isFloating && (
+                          <span className="text-[11px] font-medium tracking-[0.02em] text-white/90 whitespace-nowrap">
+                            {detectedFileSizeBytes
+                              ? `正在预读索引 (${formatHumanFileSize(detectedFileSizeBytes)})`
+                              : '正在连接播放内核'}
+                          </span>
+                        )}
+                      </div>
+                      {loadingSlowHint && !isFloating && /^https?:\/\//i.test(displayStreamUrl) && (
+                        <div className="pointer-events-auto flex items-center gap-1.5" data-no-yt-drag="true">
+                          <button
+                            type="button"
+                            data-testid="native-slow-toggle-proxy-btn"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleToggleProxyRoute();
+                            }}
+                            className="min-h-[32px] inline-flex items-center gap-1.5 rounded-full bg-slate-900/85 hover:bg-slate-800 active:scale-95 border border-white/20 px-3 py-1 text-[11px] font-medium text-sky-200 shadow-md transition-all"
+                          >
+                            <Wifi className="h-3 w-3 shrink-0" />
+                            <span>{effectiveUseProxy ? '缓冲较慢？尝试直连 CDN' : '切回代理线路重试'}</span>
+                          </button>
+                        </div>
                       )}
                     </div>
                   </>
@@ -6845,26 +6939,64 @@ export const PlaybackPreviewPlayer = forwardRef<
                     )}
 
                     {/* Center frosted dual-ring spinner + staggered wave bars + concise label */}
-                    <div
-                      className={`relative z-10 inline-flex items-center rounded-full border border-white/14 bg-slate-950/62 backdrop-blur-md shadow-[0_8px_30px_rgba(0,0,0,0.5)] ${
-                        isFloating ? 'p-2' : 'gap-2.5 px-3.5 py-1.5'
-                      }`}
-                    >
-                      <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
-                        <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
-                        <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
-                      </span>
-                      {!isFloating && (
-                        <>
-                          <span className="text-[11.5px] font-medium tracking-[0.02em] text-white/92 whitespace-nowrap">
-                            {statusLabel}
-                          </span>
-                          <span aria-hidden="true" className="inline-flex items-end gap-[2px] h-2.5">
-                            <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-sky-300/90 animate-sf-eq-pulse" />
-                            <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-blue-300/90 animate-sf-eq-pulse [animation-delay:180ms]" />
-                            <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-indigo-300/90 animate-sf-eq-pulse [animation-delay:360ms]" />
-                          </span>
-                        </>
+                    <div className="relative z-10 flex flex-col items-center gap-2 px-3">
+                      <div
+                        className={`inline-flex items-center rounded-full border border-white/14 bg-slate-950/62 backdrop-blur-md shadow-[0_8px_30px_rgba(0,0,0,0.5)] ${
+                          isFloating ? 'p-2' : 'gap-2.5 px-3.5 py-1.5'
+                        }`}
+                      >
+                        <span className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+                          <span className="absolute inset-0 rounded-full border-[1.75px] border-white/15" />
+                          <span className="absolute inset-0 rounded-full border-[1.75px] border-transparent border-t-sky-300 border-r-blue-400 animate-spin drop-shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
+                        </span>
+                        {!isFloating && (
+                          <>
+                            <span className="text-[11.5px] font-medium tracking-[0.02em] text-white/92 whitespace-nowrap">
+                              {isInitialParse && detectedMoovBytes && detectedMoovBytes >= 4 * 1024 * 1024
+                                ? `正在读取索引 (${formatHumanFileSize(detectedMoovBytes)})`
+                                : isInitialParse && detectedFileSizeBytes
+                                  ? `${statusLabel} (${formatHumanFileSize(detectedFileSizeBytes)})`
+                                  : statusLabel}
+                            </span>
+                            <span aria-hidden="true" className="inline-flex items-end gap-[2px] h-2.5">
+                              <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-sky-300/90 animate-sf-eq-pulse" />
+                              <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-blue-300/90 animate-sf-eq-pulse [animation-delay:180ms]" />
+                              <span className="w-[2px] h-2.5 origin-bottom rounded-full bg-indigo-300/90 animate-sf-eq-pulse [animation-delay:360ms]" />
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      {loadingSlowHint && !isFloating && /^https?:\/\//i.test(displayStreamUrl) && (
+                        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5" data-no-yt-drag="true">
+                          {(isNativeLocalProxyAvailable() || nativeFloatingPipAvailable) && (
+                            <button
+                              type="button"
+                              data-testid="web-slow-toggle-proxy-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleToggleProxyRoute();
+                              }}
+                              className="min-h-[32px] inline-flex items-center gap-1.5 rounded-full bg-slate-900/85 hover:bg-slate-800 active:scale-95 border border-white/20 px-3 py-1 text-[11px] font-medium text-sky-200 shadow-md transition-all"
+                            >
+                              <Wifi className="h-3 w-3 shrink-0" />
+                              <span>{effectiveUseProxy ? '缓冲慢？尝试直连 CDN' : '切回代理线路重试'}</span>
+                            </button>
+                          )}
+                          {nativeFloatingPipAvailable && (
+                            <button
+                              type="button"
+                              data-testid="web-slow-exo-btn"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleLaunchNativeExoFallback();
+                              }}
+                              className="min-h-[32px] inline-flex items-center gap-1.5 rounded-full bg-emerald-950/85 hover:bg-emerald-900 active:scale-95 border border-emerald-400/35 px-3 py-1 text-[11px] font-medium text-emerald-200 shadow-md transition-all"
+                            >
+                              <Cpu className="h-3 w-3 shrink-0" />
+                              <span>切换硬解内核</span>
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
 
@@ -7096,12 +7228,27 @@ export const PlaybackPreviewPlayer = forwardRef<
               !seekFeedback && (
                 <div
                   data-testid="native-exo-buffering-badge"
-                  className="pointer-events-none absolute inset-0 z-[24] flex items-center justify-center"
+                  className="pointer-events-none absolute inset-0 z-[24] flex flex-col items-center justify-center gap-2"
                 >
                   <div className="inline-flex items-center gap-2 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 px-3 py-1.5 text-white/95 shadow-lg">
                     <span className="h-3.5 w-3.5 rounded-full border-[1.75px] border-white/25 border-t-sky-300 animate-spin" />
                     <span className="text-[11px] font-medium tracking-wide">缓冲中...</span>
                   </div>
+                  {loadingSlowHint && /^https?:\/\//i.test(displayStreamUrl) && (
+                    <button
+                      type="button"
+                      data-no-yt-drag="true"
+                      data-testid="native-rebuffering-toggle-proxy-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleToggleProxyRoute();
+                      }}
+                      className="pointer-events-auto min-h-[32px] inline-flex items-center gap-1.5 rounded-full bg-slate-900/85 hover:bg-slate-800 active:scale-95 border border-white/20 px-3 py-1 text-[11px] font-medium text-sky-200 shadow-md transition-all"
+                    >
+                      <Wifi className="h-3 w-3 shrink-0" />
+                      <span>{effectiveUseProxy ? '卡顿？尝试直连 CDN' : '切回代理线路重试'}</span>
+                    </button>
+                  )}
                 </div>
               )}
 

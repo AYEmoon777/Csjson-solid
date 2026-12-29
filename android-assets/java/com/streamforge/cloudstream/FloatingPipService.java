@@ -122,7 +122,10 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -195,6 +198,12 @@ public class FloatingPipService extends Service {
     private static final int MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
     private static final Pattern URI_ATTR_PATTERN = Pattern.compile("(URI\\s*=\\s*\")([^\"]+)(\")", Pattern.CASE_INSENSITIVE);
     private static final Pattern RANGE_BYTES_PATTERN = Pattern.compile("bytes\\s*=\\s*(\\d+)-(\\d*)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CONTENT_RANGE_SPAN_PATTERN = Pattern.compile("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
+    private static final long PROGRESSIVE_PARALLEL_MIN_BYTES = 4L * 1024L * 1024L;
+    private static final int PROGRESSIVE_PARALLEL_CHUNK_SIZE = 512 * 1024;
+    private static final int PROGRESSIVE_PARALLEL_WORKERS = 3;
+    private static final int PROGRESSIVE_PARALLEL_WINDOW_SLOTS = 5;
+    private static final int PROGRESSIVE_PARALLEL_MAX_RETRIES = 2;
 
     private static volatile FloatingPipService sInstance = null;
     private static volatile boolean sRunning = false;
@@ -2160,7 +2169,7 @@ public class FloatingPipService extends Service {
 
     private void handleProxyClient(Socket socket) {
         try {
-            socket.setSoTimeout(35000);
+            socket.setSoTimeout(45000);
             try {
                 socket.setTcpNoDelay(true);
                 socket.setSendBufferSize(256 * 1024);
@@ -2587,6 +2596,7 @@ public class FloatingPipService extends Service {
         }
 
         HttpURLConnection conn = res.conn;
+        boolean parallelTookConn = false;
         try {
             int status = res.status;
             String finalUrl = res.finalUrl;
@@ -2780,6 +2790,23 @@ public class FloatingPipService extends Service {
                 if (isProgressiveRange) {
                     out.flush();
                 }
+                String acceptRangesHdr = conn.getHeaderField("Accept-Ranges");
+                long[] span = isProgressiveFile
+                        ? resolveProgressiveParallelSpan(effectiveStatus, contentRange, acceptRangesHdr, outLen, stripOffset)
+                        : null;
+                if (span != null) {
+                    long streamStart = span[0] + firstLen;
+                    long streamEnd = span[1];
+                    long remaining = streamEnd - streamStart + 1L;
+                    ExecutorService exec = proxyExecutor;
+                    if (remaining >= PROGRESSIVE_PARALLEL_MIN_BYTES && exec != null && !exec.isShutdown()) {
+                        Integer learned = !hostKey.isEmpty() ? winningHeaderModeByHost.get(hostKey) : null;
+                        int headerMode = (learned != null && learned >= 0 && learned <= 6) ? learned : startMode;
+                        parallelTookConn = true;
+                        streamProgressiveParallel(finalUrl, headerMode, in, conn, streamStart, streamEnd, out);
+                        return;
+                    }
+                }
                 byte[] buf = new byte[streamBufSize];
                 int n;
                 while ((n = in.read(buf)) != -1) {
@@ -2788,8 +2815,279 @@ public class FloatingPipService extends Service {
             }
             out.flush();
         } finally {
-            conn.disconnect();
+            if (!parallelTookConn) {
+                conn.disconnect();
+            }
         }
+    }
+
+    private static long[] resolveProgressiveParallelSpan(
+            int effectiveStatus,
+            String contentRange,
+            String acceptRanges,
+            long outLen,
+            int stripOffset
+    ) {
+        if (stripOffset != 0 || outLen < PROGRESSIVE_PARALLEL_MIN_BYTES) {
+            return null;
+        }
+        if (effectiveStatus == 206 && contentRange != null && !contentRange.isEmpty()) {
+            Matcher m = CONTENT_RANGE_SPAN_PATTERN.matcher(contentRange.trim());
+            if (m.find()) {
+                try {
+                    long start = Long.parseLong(m.group(1));
+                    long end = Long.parseLong(m.group(2));
+                    if (end >= start && (end - start + 1L) >= PROGRESSIVE_PARALLEL_MIN_BYTES) {
+                        return new long[]{start, end};
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+        }
+        if (effectiveStatus == 200
+                && acceptRanges != null
+                && acceptRanges.toLowerCase(Locale.US).contains("bytes")) {
+            return new long[]{0L, outLen - 1L};
+        }
+        return null;
+    }
+
+    private void streamProgressiveParallel(
+            final String finalUrl,
+            final int headerMode,
+            final BufferedInputStream firstConnIn,
+            final HttpURLConnection firstConn,
+            final long streamStart,
+            final long streamEnd,
+            final OutputStream out
+    ) throws IOException {
+        final long totalBytes = streamEnd - streamStart + 1L;
+        final long totalChunksLong = (totalBytes + PROGRESSIVE_PARALLEL_CHUNK_SIZE - 1L) / PROGRESSIVE_PARALLEL_CHUNK_SIZE;
+        final int totalChunks = (int) Math.min(Integer.MAX_VALUE, totalChunksLong);
+        final ConcurrentHashMap<Integer, byte[]> readyChunks = new ConcurrentHashMap<>();
+        final Object windowLock = new Object();
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicLong writeCursorChunk = new AtomicLong(0L);
+        final AtomicLong nextFetchChunk = new AtomicLong(1L);
+        final AtomicReference<IOException> workerError = new AtomicReference<>(null);
+
+        final Runnable workerTask = new Runnable() {
+            @Override
+            public void run() {
+                while (!cancelled.get()) {
+                    long cursorNow = writeCursorChunk.get();
+                    long idxLong = nextFetchChunk.get();
+                    if (idxLong >= totalChunks) {
+                        return;
+                    }
+                    if (idxLong >= cursorNow + PROGRESSIVE_PARALLEL_WINDOW_SLOTS) {
+                        synchronized (windowLock) {
+                            while (!cancelled.get()
+                                    && nextFetchChunk.get() >= writeCursorChunk.get() + PROGRESSIVE_PARALLEL_WINDOW_SLOTS) {
+                                try {
+                                    windowLock.wait(250);
+                                } catch (InterruptedException ignored) {
+                                    return;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if (!nextFetchChunk.compareAndSet(idxLong, idxLong + 1L)) {
+                        continue;
+                    }
+                    int idx = (int) idxLong;
+                    long chunkStart = streamStart + idxLong * (long) PROGRESSIVE_PARALLEL_CHUNK_SIZE;
+                    long chunkEnd = Math.min(streamEnd, chunkStart + PROGRESSIVE_PARALLEL_CHUNK_SIZE - 1L);
+                    int expectedLen = (int) (chunkEnd - chunkStart + 1L);
+                    try {
+                        byte[] data = fetchProgressiveRangeChunkWithRetry(
+                                finalUrl,
+                                headerMode,
+                                chunkStart,
+                                chunkEnd,
+                                expectedLen,
+                                cancelled
+                        );
+                        if (cancelled.get()) {
+                            return;
+                        }
+                        readyChunks.put(idx, data);
+                        synchronized (windowLock) {
+                            windowLock.notifyAll();
+                        }
+                    } catch (IOException ex) {
+                        workerError.compareAndSet(null, ex);
+                        cancelled.set(true);
+                        synchronized (windowLock) {
+                            windowLock.notifyAll();
+                        }
+                        return;
+                    }
+                }
+            }
+        };
+
+        ExecutorService exec = proxyExecutor;
+        if (totalChunks > 1 && exec != null && !exec.isShutdown()) {
+            int workerCount = Math.min(PROGRESSIVE_PARALLEL_WORKERS, totalChunks - 1);
+            for (int w = 0; w < workerCount; w++) {
+                exec.submit(workerTask);
+            }
+        }
+
+        try {
+            long firstChunkEnd = Math.min(streamEnd, streamStart + PROGRESSIVE_PARALLEL_CHUNK_SIZE - 1L);
+            int firstTarget = (int) (firstChunkEnd - streamStart + 1L);
+            byte[] buf = new byte[65536];
+            int firstDone = 0;
+            try {
+                while (firstDone < firstTarget && !cancelled.get()) {
+                    int want = Math.min(buf.length, firstTarget - firstDone);
+                    int n = firstConnIn.read(buf, 0, want);
+                    if (n < 0) break;
+                    if (n > 0) {
+                        out.write(buf, 0, n);
+                        firstDone += n;
+                    }
+                }
+            } catch (IOException firstErr) {
+                if (firstDone == 0 && cancelled.get()) {
+                    throw firstErr;
+                }
+            } finally {
+                safeClose(firstConnIn);
+                try {
+                    firstConn.disconnect();
+                } catch (Exception ignored) {}
+            }
+
+            if (!cancelled.get() && firstDone < firstTarget) {
+                byte[] rem = fetchProgressiveRangeChunkWithRetry(
+                        finalUrl,
+                        headerMode,
+                        streamStart + firstDone,
+                        firstChunkEnd,
+                        firstTarget - firstDone,
+                        cancelled
+                );
+                out.write(rem);
+            }
+            out.flush();
+            writeCursorChunk.set(1L);
+            synchronized (windowLock) {
+                windowLock.notifyAll();
+            }
+
+            for (int chunkIdx = 1; chunkIdx < totalChunks; chunkIdx++) {
+                if (cancelled.get()) {
+                    IOException err = workerError.get();
+                    throw (err != null ? err : new IOException("Parallel progressive stream cancelled"));
+                }
+                byte[] chunkData = readyChunks.remove(chunkIdx);
+                while (chunkData == null) {
+                    if (cancelled.get()) {
+                        IOException err = workerError.get();
+                        throw (err != null ? err : new IOException("Parallel progressive stream cancelled"));
+                    }
+                    synchronized (windowLock) {
+                        chunkData = readyChunks.remove(chunkIdx);
+                        if (chunkData == null && !cancelled.get()) {
+                            try {
+                                windowLock.wait(250);
+                            } catch (InterruptedException ie) {
+                                throw new IOException("Interrupted waiting for progressive chunk " + chunkIdx, ie);
+                            }
+                            chunkData = readyChunks.remove(chunkIdx);
+                        }
+                    }
+                }
+                out.write(chunkData);
+                writeCursorChunk.set((long) chunkIdx + 1L);
+                synchronized (windowLock) {
+                    windowLock.notifyAll();
+                }
+            }
+            out.flush();
+        } finally {
+            cancelled.set(true);
+            synchronized (windowLock) {
+                windowLock.notifyAll();
+            }
+            readyChunks.clear();
+        }
+    }
+
+    private byte[] fetchProgressiveRangeChunkWithRetry(
+            String finalUrl,
+            int headerMode,
+            long startByte,
+            long endByte,
+            int expectedLen,
+            AtomicBoolean cancelled
+    ) throws IOException {
+        IOException lastErr = null;
+        String rangeVal = "bytes=" + startByte + "-" + endByte;
+        for (int attempt = 0; attempt <= PROGRESSIVE_PARALLEL_MAX_RETRIES; attempt++) {
+            if (cancelled.get()) {
+                throw new IOException("Cancelled");
+            }
+            HttpResult chunkRes = openUpstreamWithMode(finalUrl, rangeVal, headerMode);
+            if (chunkRes == null || chunkRes.conn == null) {
+                lastErr = new IOException("Range chunk timeout");
+                if (attempt < PROGRESSIVE_PARALLEL_MAX_RETRIES) {
+                    try {
+                        Thread.sleep(150L * (attempt + 1));
+                    } catch (InterruptedException ie) {
+                        throw lastErr;
+                    }
+                }
+                continue;
+            }
+            HttpURLConnection chunkConn = chunkRes.conn;
+            InputStream chunkIn = null;
+            try {
+                if (chunkRes.status == 416) {
+                    throw new IOException("Upstream HTTP 416 Range Not Satisfiable");
+                }
+                if (chunkRes.status != 206) {
+                    IOException codeErr = new IOException("Expected HTTP 206 for Range chunk, got " + chunkRes.status);
+                    if (chunkRes.status < 500 && chunkRes.status != 429) {
+                        throw codeErr;
+                    }
+                    lastErr = codeErr;
+                    continue;
+                }
+                chunkIn = chunkConn.getInputStream();
+                byte[] outBuf = new byte[expectedLen];
+                int readTotal = 0;
+                while (readTotal < expectedLen) {
+                    if (cancelled.get()) {
+                        throw new IOException("Cancelled");
+                    }
+                    int r = chunkIn.read(outBuf, readTotal, expectedLen - readTotal);
+                    if (r < 0) {
+                        throw new IOException("Truncated Range chunk (" + readTotal + "/" + expectedLen + ")");
+                    }
+                    readTotal += r;
+                }
+                return outBuf;
+            } catch (IOException ex) {
+                lastErr = ex;
+                if (cancelled.get() || ex.getMessage() != null && ex.getMessage().contains("416")
+                        || attempt >= PROGRESSIVE_PARALLEL_MAX_RETRIES) {
+                    throw ex;
+                }
+                try {
+                    Thread.sleep(150L * (attempt + 1));
+                } catch (InterruptedException ie) {
+                    throw ex;
+                }
+            } finally {
+                safeClose(chunkIn);
+                drainAndDisconnect(chunkConn);
+            }
+        }
+        throw (lastErr != null ? lastErr : new IOException("Progressive Range chunk failed"));
     }
 
     private static void writeHttpChunk(OutputStream out, byte[] data, int offset, int length) throws IOException {
@@ -2904,7 +3202,7 @@ public class FloatingPipService extends Service {
                 conn = ProxyRouter.openConnection(url, currentUseProxy);
                 conn.setInstanceFollowRedirects(false);
                 conn.setConnectTimeout(12000);
-                conn.setReadTimeout(30000);
+                conn.setReadTimeout(40000);
                 conn.setRequestMethod("GET");
                 conn.setRequestProperty("Accept", "*/*");
                 conn.setRequestProperty("Accept-Encoding", "identity");
@@ -5217,7 +5515,7 @@ public class FloatingPipService extends Service {
             DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(12000)
-                    .setReadTimeoutMs(30000);
+                    .setReadTimeoutMs(45000);
 
             DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(4);
 
@@ -5637,8 +5935,8 @@ public class FloatingPipService extends Service {
 
             DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                     .setAllowCrossProtocolRedirects(true)
-                    .setConnectTimeoutMs(10000)
-                    .setReadTimeoutMs(18000);
+                    .setConnectTimeoutMs(12000)
+                    .setReadTimeoutMs(25000);
             DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(1);
 
             MediaSource mediaSource;
