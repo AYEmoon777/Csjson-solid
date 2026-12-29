@@ -3,7 +3,13 @@ import { ChevronDown } from 'lucide-react';
 import type { WatchHistoryItem } from '../lib/watchHistory';
 import { formatEpisodeBadgeLabel, matchEpisodeLocation } from '../lib/seriesTemplate';
 import { findMatchingSiteMemory } from '../lib/siteMemory';
-import type { SeriesCatalog, SeriesEpisodeItem, SiteMemoryRecord } from '../types/cloudstream';
+import { getStreamVariantInfo } from '../lib/streamContainer';
+import type {
+  DrawerStreamRouteOption,
+  SeriesCatalog,
+  SeriesEpisodeItem,
+  SiteMemoryRecord,
+} from '../types/cloudstream';
 import { VideoDetailDrawer } from './VideoDetailDrawer';
 
 interface VideoTitleInfoCardProps {
@@ -21,6 +27,9 @@ interface VideoTitleInfoCardProps {
     episode: SeriesEpisodeItem,
     sourceLabel: string
   ) => void | Promise<boolean>;
+  routes?: DrawerStreamRouteOption[];
+  activeStreamUrl?: string;
+  onSelectRoute?: (option: DrawerStreamRouteOption) => void;
   getDrawerTopPx?: () => number;
   onUpdateTags?: (id: string, tags: string[]) => void;
   onOpenInWorkbench?: (item: WatchHistoryItem) => void;
@@ -52,6 +61,9 @@ export function VideoTitleInfoCard({
   cachedEpisodeUrls,
   busyEpisodeUrls,
   onSelectEpisode,
+  routes,
+  activeStreamUrl,
+  onSelectRoute,
   getDrawerTopPx,
   onUpdateTags,
   onOpenInWorkbench,
@@ -82,6 +94,11 @@ export function VideoTitleInfoCard({
     ? seriesCatalog!.sources[matchedLoc.sourceIdx]?.episodes[matchedLoc.episodeIdx]?.label
     : undefined;
   const episodeBadge = formatEpisodeBadgeLabel(matchedEpLabel || item?.episodeLabel);
+  const stripVariant = getStreamVariantInfo(
+    activeStreamUrl || item?.streamUrl,
+    item?.serverLabel,
+    item?.lineName
+  );
 
   const resolveAnchorTop = useCallback(() => {
     const providedTop = getDrawerTopPx?.();
@@ -192,13 +209,23 @@ export function VideoTitleInfoCard({
             )}
             {displayTitle}
           </h2>
-          <span
-            aria-hidden="true"
-            className="h-7 w-7 inline-flex items-center justify-center rounded-full bg-slate-100 text-slate-600 shrink-0 mt-0.5 transition-transform duration-300"
-            style={{ transform: drawerOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}
-          >
-            <ChevronDown className="w-4 h-4" />
-          </span>
+          <div className="shrink-0 flex items-center gap-1.5 mt-0.5">
+            {stripVariant.label && (
+              <span
+                title={stripVariant.reason}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-semibold leading-none ${stripVariant.badgeClass}`}
+              >
+                {stripVariant.label}
+              </span>
+            )}
+            <span
+              aria-hidden="true"
+              className="h-7 w-7 inline-flex items-center justify-center rounded-full bg-slate-100 text-slate-600 transition-transform duration-300"
+              style={{ transform: drawerOpen ? 'rotate(180deg)' : 'rotate(0deg)' }}
+            >
+              <ChevronDown className="w-4 h-4" />
+            </span>
+          </div>
         </div>
       </div>
 
@@ -229,6 +256,9 @@ export function VideoTitleInfoCard({
               }
             : undefined
         }
+        routes={routes}
+        activeStreamUrl={activeStreamUrl}
+        onSelectRoute={onSelectRoute}
         getAnchorTopPx={resolveAnchorTop}
         onUpdateTags={onUpdateTags}
         onOpenInWorkbench={onOpenInWorkbench}

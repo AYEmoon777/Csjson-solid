@@ -4,9 +4,11 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   buildWebViewDecodeErrorMessage,
+  classifyStreamVariant,
   detectMp4CodecHintsFromHeader,
   formatContainerDisplayLabel,
   formatHumanFileSize,
+  getStreamVariantInfo,
   isWebViewUnsupportedContainer,
   parseContentRangeTotalBytes,
   parseDetectedContainerHeader,
@@ -138,6 +140,18 @@ test('Android Java media proxies & ExoPlayer include MPEG-TS magic sniffing, CBR
   assert.match(pipServiceSrc, /PROGRESSIVE_PARALLEL_WINDOW_SLOTS = 5/);
   assert.match(pipServiceSrc, /didAutoReset416ToStart/);
   assert.match(pipServiceSrc, /CDN HTTP 416/);
+  assert.match(pipServiceSrc, /SeekParameters\.NEXT_SYNC/);
+  assert.match(pipServiceSrc, /SeekParameters\.PREVIOUS_SYNC/);
+  assert.match(pipServiceSrc, /exoPlayer\.setPlaybackSpeed\(speed\)/);
+  assert.match(pipServiceSrc, /"seek_fwd"\.equals\(action\)/);
+  assert.match(pipServiceSrc, /"seek_bwd"\.equals\(action\)/);
+  assert.match(pipServiceSrc, /if \(isDockedMode && !isAppVisible\) return false;/);
+
+  const nativeBrowserSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/nativeBrowser.ts'),
+    'utf8'
+  );
+  assert.match(nativeBrowserSrc, /'seek_fwd' \| 'seek_bwd' \| 'speed'/);
 
   const pluginSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/NativeBrowserPlugin.java'),
@@ -244,6 +258,49 @@ test('detectMp4CodecHintsFromHeader extracts moov byte size and detects HEVC / A
   assert.equal(ac3Hints.hasHevc, false);
   assert.equal(ac3Hints.hasUnsupportedAudio, true);
   assert.equal(ac3Hints.moovBytes, 512_000);
+});
+
+test('classifyStreamVariant and getStreamVariantInfo distinguish original vs transcoded lines with fixed color blocks', () => {
+  assert.equal(
+    classifyStreamVariant(
+      'https://dl-a10b-0862.mypikpak.com/download/?fid=abc&category=original&sign=123'
+    ),
+    'original'
+  );
+  assert.equal(
+    classifyStreamVariant(
+      'https://dl-a10b-1531.mypikpak.com/download/?fid=xyz&category=transcoded&sign=456'
+    ),
+    'transcoded'
+  );
+  assert.equal(
+    classifyStreamVariant('https://cdn.example.com/video.mp4', 'PikPak 转码线路 1080P'),
+    'transcoded'
+  );
+  assert.equal(
+    classifyStreamVariant('https://cdn.example.com/video.mp4', '原画直出'),
+    'original'
+  );
+  assert.equal(
+    classifyStreamVariant('https://cdn.example.com/master.m3u8', '默认线路', 'HTTP 200'),
+    'unknown'
+  );
+  // Explicit transcoded marker wins even if label mentions original source
+  assert.equal(
+    classifyStreamVariant('https://cdn.example.com/play?category=transcoded', '原始链接'),
+    'transcoded'
+  );
+
+  const origInfo = getStreamVariantInfo('https://cdn.example.com/dl?category=original');
+  const transInfo = getStreamVariantInfo('https://cdn.example.com/dl?category=transcoded');
+  assert.equal(origInfo.label, '原画');
+  assert.equal(transInfo.label, '转码');
+  assert.notEqual(origInfo.chipFillClass, transInfo.chipFillClass);
+  assert.match(origInfo.chipActiveBorderClass, /border-blue-600/);
+  assert.match(transInfo.chipActiveBorderClass, /border-blue-600/);
+  // Active border class must NOT override background fill color block
+  assert.doesNotMatch(origInfo.chipActiveBorderClass, /\bbg-/);
+  assert.doesNotMatch(transInfo.chipActiveBorderClass, /\bbg-/);
 });
 
 

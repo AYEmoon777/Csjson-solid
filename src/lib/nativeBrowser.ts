@@ -501,7 +501,7 @@ interface NativeBrowserPluginInterface {
     ok?: boolean;
   } | null>;
   controlFloatingPip?: (options: {
-    action: 'play' | 'pause' | 'toggle' | 'seek';
+    action: 'play' | 'pause' | 'toggle' | 'seek' | 'seek_fwd' | 'seek_bwd' | 'speed';
     positionMs?: number;
   }) => Promise<{
     ok?: boolean;
@@ -2361,7 +2361,7 @@ export function updateNativeFloatingPipBounds(rect: NativeDockRect): void {
 }
 
 export async function controlNativeFloatingPip(
-  action: 'play' | 'pause' | 'toggle' | 'seek',
+  action: 'play' | 'pause' | 'toggle' | 'seek' | 'seek_fwd' | 'seek_bwd' | 'speed',
   positionMs?: number
 ): Promise<boolean> {
   const plugin = getNativeBrowserPlugin();

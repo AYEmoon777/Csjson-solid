@@ -1130,13 +1130,13 @@ public class FloatingPipService extends Service {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_RUNNING_LOW
+        boolean memoryTight = (level == TRIM_MEMORY_RUNNING_LOW
+                || level == TRIM_MEMORY_RUNNING_CRITICAL
                 || level == TRIM_MEMORY_BACKGROUND
                 || level == TRIM_MEMORY_MODERATE
-                || level == TRIM_MEMORY_COMPLETE) {
+                || level == TRIM_MEMORY_COMPLETE);
+        if (memoryTight) {
             clearProxyResponseCache();
-        }
-        if (level >= TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
             if (shadowSubtitlePlayer != null) {
                 mainHandler.post(new Runnable() {
                     @Override
@@ -1150,6 +1150,8 @@ public class FloatingPipService extends Service {
                     }
                 });
             }
+        }
+        if (level == TRIM_MEMORY_RUNNING_CRITICAL || level == TRIM_MEMORY_MODERATE || level == TRIM_MEMORY_COMPLETE) {
             long now = System.currentTimeMillis();
             if (now - lastTrimLogAtMs > 60_000L && sRunning) {
                 lastTrimLogAtMs = now;
@@ -1847,8 +1849,14 @@ public class FloatingPipService extends Service {
             wmParams.width = 1;
             wmParams.height = 1;
             safeUpdateLayout();
+            // Shed duplicate look-ahead ExoPlayer & proxy cache in backgrounded docked mode to avoid 4GB LMKD kills
+            clearProxyResponseCache();
+            syncShadowLookAheadState(false);
         } else {
             applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+            if (sSubtitleEnabled && sSubtitleSyncEnabled) {
+                syncShadowLookAheadState(false);
+            }
         }
     }
 
@@ -1866,10 +1874,25 @@ public class FloatingPipService extends Service {
             exoPlayer.pause();
         } else if ("toggle".equals(action)) {
             togglePlayPause();
-        } else if ("seek".equals(action) && positionMs >= 0L) {
+        } else if ("speed".equals(action)) {
+            float speed = positionMs > 0L ? (positionMs / 100f) : 1f;
+            if (speed < 0.5f) speed = 0.5f;
+            if (speed > 3.0f) speed = 3.0f;
+            try {
+                exoPlayer.setPlaybackSpeed(speed);
+            } catch (Exception ignored) {
+            }
+        } else if (("seek".equals(action) || "seek_fwd".equals(action) || "seek_bwd".equals(action)) && positionMs >= 0L) {
             final long targetMs = positionMs;
+            final SeekParameters seekParams = lastPlayIsHls
+                    ? SeekParameters.DEFAULT
+                    : "seek_fwd".equals(action)
+                            ? SeekParameters.NEXT_SYNC
+                            : "seek_bwd".equals(action)
+                                    ? SeekParameters.PREVIOUS_SYNC
+                                    : SeekParameters.CLOSEST_SYNC;
             seekGuardTargetMs = targetMs;
-            seekGuardUntilMs = System.currentTimeMillis() + 1400L;
+            seekGuardUntilMs = System.currentTimeMillis() + 3000L;
             sLastPositionMs = targetMs;
             if (pendingSeekRunnable != null) {
                 mainHandler.removeCallbacks(pendingSeekRunnable);
@@ -1880,6 +1903,10 @@ public class FloatingPipService extends Service {
             if (elapsed >= 90L) {
                 lastSeekDispatchAtMs = now;
                 if (isWarmingUp) sFirstFrameRendered = false;
+                try {
+                    exoPlayer.setSeekParameters(seekParams);
+                } catch (Exception ignored) {
+                }
                 exoPlayer.seekTo(targetMs);
                 onMainPlayerSeeked(targetMs);
                 updateProgressBar();
@@ -1891,8 +1918,12 @@ public class FloatingPipService extends Service {
                         if (exoPlayer != null) {
                             lastSeekDispatchAtMs = System.currentTimeMillis();
                             seekGuardTargetMs = targetMs;
-                            seekGuardUntilMs = lastSeekDispatchAtMs + 1400L;
+                            seekGuardUntilMs = lastSeekDispatchAtMs + 3000L;
                             if (isWarmingUp) sFirstFrameRendered = false;
+                            try {
+                                exoPlayer.setSeekParameters(seekParams);
+                            } catch (Exception ignored) {
+                            }
                             exoPlayer.seekTo(targetMs);
                             onMainPlayerSeeked(targetMs);
                             sLastPositionMs = targetMs;
@@ -5861,6 +5892,7 @@ public class FloatingPipService extends Service {
 
     private boolean canUseLookAheadSync() {
         if (!sRunning || !sSubtitleEnabled || !sSubtitleSyncEnabled) return false;
+        if (isDockedMode && !isAppVisible) return false;
         if (exoPlayer == null || subtitleEngine == null || lastPlayUrl == null || lastPlayUrl.isEmpty()) return false;
         if (!subtitleEngine.isChunkedEngineActive()) return false;
         if (isLookAheadShadowBlocked()) return false;

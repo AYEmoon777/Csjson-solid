@@ -40,6 +40,7 @@ import {
 import {
   ALL_TV_TYPES,
   type CapturedStreamHeaders,
+  type DrawerStreamRouteOption,
   type ExtractedSiteProfile,
   type ExtractionErrorItem,
   type ExtractionToolStep,
@@ -121,6 +122,7 @@ import {
   type SavedPlayerGesture,
 } from '../lib/nativeBrowser';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
+import { getStreamVariantInfo } from '../lib/streamContainer';
 import {
   clearDefaultExternalPlayer,
   loadDefaultExternalPlayer,
@@ -290,6 +292,9 @@ interface ExtractorWorkbenchProps {
     episodeLabel?: string;
     lineName?: string;
     seriesKey?: string;
+    routes?: DrawerStreamRouteOption[];
+    mediaProxyToken?: string;
+    baseTitle?: string;
   }) => void;
   activeGlobalStreamUrl?: string | null;
   activeGlobalStreamReady?: boolean;
@@ -2867,6 +2872,27 @@ export function ExtractorWorkbench({
       const playerTitle = `${pv.testedTitle || targetSite?.name || '影片'} · ${route.serverLabel}`;
       const useProxyFlag = isSiteProxyEnabled(targetSite);
       if (onOpenGlobalPlayer) {
+        const visibleRoutesRaw = pv.routes
+          .map((r, idx) => ({ route: r, originalIdx: idx }))
+          .filter(
+            ({ route: r }) =>
+              !r.isLiveStream &&
+              !r.isShortClip &&
+              !isLikelyAdOrPreviewStreamUrl(r.streamUrl)
+          );
+        const drawerRoutes: DrawerStreamRouteOption[] = rankRoutesBySpeedAndQuality(
+          visibleRoutesRaw.map((x) => x.route),
+          { preferSpeed: true, isDisguised: isDisguisedStreamRoute }
+        ).map(
+          (sortedRoute) =>
+            visibleRoutesRaw.find((x) => x.route === sortedRoute) || {
+              route: sortedRoute,
+              originalIdx: 0,
+            }
+        );
+        if (!drawerRoutes.some((opt) => opt.route.streamUrl === route.streamUrl)) {
+          drawerRoutes.unshift({ route, originalIdx: originalRouteIdx });
+        }
         setPreviewRoute(null);
         onOpenGlobalPlayer({
           src: streamSrc,
@@ -2885,6 +2911,9 @@ export function ExtractorWorkbench({
           episodeLabel: activeEpLabel,
           lineName: effectiveLineName,
           seriesKey: computedSeriesKey,
+          routes: drawerRoutes,
+          mediaProxyToken: activeToken || undefined,
+          baseTitle: pv.testedTitle || targetSite?.name || '影片',
         });
         return;
       }
@@ -7907,15 +7936,44 @@ export function ExtractorWorkbench({
                               .map((x) => x.route.responseLatencyMs)
                               .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
                               .sort((a, b) => a - b)[0];
+                            const hasOriginalRoute = visibleRoutesWithIdx.some(
+                              ({ route: r }) =>
+                                getStreamVariantInfo(r.streamUrl, r.serverLabel, r.statusText).kind === 'original'
+                            );
+                            const hasTranscodedRoute = visibleRoutesWithIdx.some(
+                              ({ route: r }) =>
+                                getStreamVariantInfo(r.streamUrl, r.serverLabel, r.statusText).kind === 'transcoded'
+                            );
+                            const activeRouteVariant = getStreamVariantInfo(
+                              route.streamUrl,
+                              route.serverLabel,
+                              route.statusText
+                            );
 
                             return (
                               <div className="border-t border-slate-200/80 pt-2.5 space-y-2 min-w-0 overflow-hidden">
-                                {/* Light timing summary header + batch re-probe */}
+                                {/* Light timing summary header + variant color legend + batch re-probe */}
                                 <div className="flex items-center justify-between gap-1.5 text-[11px] text-slate-600 min-w-0">
                                   <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                                     <span className="font-semibold text-slate-800 whitespace-nowrap">
                                       线路列表 ({visibleRoutesWithIdx.length})
                                     </span>
+                                    {(hasOriginalRoute || hasTranscodedRoute) && (
+                                      <span className="inline-flex items-center gap-1.5 text-[10px] text-slate-500 whitespace-nowrap">
+                                        {hasOriginalRoute && (
+                                          <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 text-emerald-800">
+                                            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                                            原画
+                                          </span>
+                                        )}
+                                        {hasTranscodedRoute && (
+                                          <span className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200/80 px-1.5 py-0.5 text-amber-800">
+                                            <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                                            转码
+                                          </span>
+                                        )}
+                                      </span>
+                                    )}
                                     {typeof pv.totalDecryptMs === 'number' && (
                                       <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-600 whitespace-nowrap">
                                         解密 {formatLatencyLabel(pv.totalDecryptMs)}
@@ -7946,16 +8004,21 @@ export function ExtractorWorkbench({
                                   </button>
                                 </div>
 
-                                {/* Horizontal numbered route tab row */}
+                                {/* Horizontal numbered route tab row (fill color identifies original/transcoded; selection ONLY changes border) */}
                                 <div
                                   role="tablist"
                                   aria-label="线路编号切换"
-                                  className="flex items-center gap-1.5 overflow-x-auto pb-1 min-w-0"
+                                  className="flex items-center gap-1.5 overflow-x-auto pb-1 pt-0.5 px-0.5 min-w-0"
                                 >
                                   {visibleRoutesWithIdx.map(({ route: r, originalIdx: oIdx }, listIdx) => {
                                     const active = listIdx === safeTabIdx;
                                     const probingThis = Boolean(probingRouteUrls[r.streamUrl]);
                                     const rMs = r.responseLatencyMs;
+                                    const variant = getStreamVariantInfo(
+                                      r.streamUrl,
+                                      r.serverLabel,
+                                      r.statusText
+                                    );
                                     const dotClass = probingThis
                                       ? 'bg-blue-500 animate-pulse'
                                       : r.playable
@@ -7968,17 +8031,26 @@ export function ExtractorWorkbench({
                                         role="tab"
                                         aria-selected={active}
                                         data-testid={`route-tab-${listIdx + 1}`}
+                                        data-stream-variant={variant.kind}
+                                        title={variant.reason || undefined}
                                         onClick={() => setSelectedRouteTabIdx(listIdx)}
-                                        className={`shrink-0 inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                        className={`shrink-0 inline-flex items-center gap-1.5 rounded-md border-[1.5px] px-2.5 py-1.5 text-[11px] font-medium transition-[border-color,box-shadow] whitespace-nowrap ${variant.chipFillClass} ${variant.chipTextClass} ${
                                           active
-                                            ? 'border-blue-500 bg-white text-blue-700 shadow-xs ring-1 ring-blue-100'
-                                            : 'border-slate-200/90 bg-white/70 text-slate-600 hover:bg-white hover:border-slate-300'
+                                            ? variant.chipActiveBorderClass
+                                            : variant.chipBorderClass
                                         }`}
                                       >
                                         <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}`} />
                                         <span className="font-mono font-semibold">#{listIdx + 1}</span>
+                                        {variant.label && (
+                                          <span
+                                            className={`rounded px-1 py-0.5 text-[9.5px] font-semibold leading-none ${variant.chipTagClass}`}
+                                          >
+                                            {variant.label}
+                                          </span>
+                                        )}
                                         {r.videoSpec?.qualityLabel && (
-                                          <span className="text-[10px] text-slate-500">
+                                          <span className="text-[10px] opacity-80">
                                             {r.videoSpec.qualityLabel}
                                           </span>
                                         )}
@@ -7986,16 +8058,16 @@ export function ExtractorWorkbench({
                                           <span
                                             className={`font-mono text-[10px] ${
                                               getLatencyTone(rMs) === 'fast'
-                                                ? 'text-emerald-600'
+                                                ? 'text-emerald-700'
                                                 : getLatencyTone(rMs) === 'medium'
-                                                  ? 'text-amber-600'
-                                                  : 'text-rose-600'
+                                                  ? 'text-amber-700'
+                                                  : 'text-rose-700'
                                             }`}
                                           >
                                             {formatLatencyLabel(rMs)}
                                           </span>
                                         ) : !r.playable ? (
-                                          <span className="text-[10px] text-rose-500">FAIL</span>
+                                          <span className="text-[10px] text-rose-600">FAIL</span>
                                         ) : null}
                                       </button>
                                     );
@@ -8024,6 +8096,15 @@ export function ExtractorWorkbench({
                                     >
                                       {route.playable ? '可播 PASS' : '失败 FAIL'}
                                     </span>
+                                    {activeRouteVariant.label && (
+                                      <span
+                                        data-testid="active-route-variant-badge"
+                                        title={activeRouteVariant.reason}
+                                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold ${activeRouteVariant.badgeClass}`}
+                                      >
+                                        {activeRouteVariant.label}
+                                      </span>
+                                    )}
                                     <span className="font-semibold text-slate-900 break-words">
                                       {route.serverLabel}
                                     </span>

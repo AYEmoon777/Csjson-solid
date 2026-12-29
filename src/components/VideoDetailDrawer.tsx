@@ -18,10 +18,13 @@ import {
 import { hasDrawerCrossedRegionCenter } from '../lib/pipGeometry';
 import { formatEpisodeBadgeLabel, matchEpisodeLocation } from '../lib/seriesTemplate';
 import type {
+  DrawerStreamRouteOption,
   SeriesCatalog,
   SeriesEpisodeItem,
   SiteStreamLinkProfile,
 } from '../types/cloudstream';
+import { getStreamVariantInfo } from '../lib/streamContainer';
+import { formatLatencyLabel, getLatencyTone } from '../lib/verifyQueue';
 import {
   formatExpiryStatus,
   formatTtlDuration,
@@ -77,6 +80,10 @@ export interface VideoDetailDrawerProps {
   ) => void | Promise<boolean>;
   /** Optional site-level playback link memory template learned from this site's history */
   siteStreamProfile?: SiteStreamLinkProfile;
+  /** Optional multi-line verified routes for direct switching inside the drawer without returning to workbench */
+  routes?: DrawerStreamRouteOption[];
+  activeStreamUrl?: string;
+  onSelectRoute?: (option: DrawerStreamRouteOption) => void;
 }
 
 function formatDateTimeShort(iso?: string): string {
@@ -163,6 +170,9 @@ export function VideoDetailDrawer({
   busyEpisodeUrls,
   onSelectEpisode,
   siteStreamProfile,
+  routes,
+  activeStreamUrl,
+  onSelectRoute,
 }: VideoDetailDrawerProps) {
   const [mounted, setMounted] = useState(open);
   const [anchorTopPx, setAnchorTopPx] = useState<number>(() => {
@@ -790,6 +800,32 @@ export function VideoDetailDrawer({
     return parts.join(' · ');
   })();
 
+  const effectiveStreamUrl = activeStreamUrl || activeItem?.streamUrl || '';
+  const activeStreamVariant = getStreamVariantInfo(
+    effectiveStreamUrl,
+    activeItem?.serverLabel,
+    activeItem?.lineName
+  );
+  const drawerRouteList = routes || [];
+  const drawerHasOriginalRoute = drawerRouteList.some(
+    (opt) =>
+      getStreamVariantInfo(opt.route.streamUrl, opt.route.serverLabel, opt.route.statusText)
+        .kind === 'original'
+  );
+  const drawerHasTranscodedRoute = drawerRouteList.some(
+    (opt) =>
+      getStreamVariantInfo(opt.route.streamUrl, opt.route.serverLabel, opt.route.statusText)
+        .kind === 'transcoded'
+  );
+  const showDrawerRoutesPanel =
+    drawerRouteList.length > 1 ||
+    (drawerRouteList.length === 1 &&
+      getStreamVariantInfo(
+        drawerRouteList[0].route.streamUrl,
+        drawerRouteList[0].route.serverLabel,
+        drawerRouteList[0].route.statusText
+      ).kind !== 'unknown');
+
   const effectiveLinkType = activeItem?.streamLinkType || siteStreamProfile?.primaryType;
   const expiryStatus = formatExpiryStatus(activeItem?.streamExpiresAt);
   const linkTypeBadgeText = (() => {
@@ -964,6 +1000,15 @@ export function VideoDetailDrawer({
                       {displayStreamType}
                     </span>
                   )}
+                  {activeStreamVariant.label && (
+                    <span
+                      data-testid="drawer-stream-variant-badge"
+                      title={activeStreamVariant.reason}
+                      className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${activeStreamVariant.badgeClass}`}
+                    >
+                      {activeStreamVariant.label}
+                    </span>
+                  )}
                   {linkTypeBadgeText && (
                     <span
                       className={`px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${linkTypeBadgeClass}`}
@@ -1039,6 +1084,118 @@ export function VideoDetailDrawer({
                 )}
                 <span>{hasDur ? formatHistoryTime(activeItem.durationSeconds) : '--:--'}</span>
               </div>
+            </div>
+          )}
+
+          {/* Embedded multi-line direct-link switcher (original vs transcoded color blocks; selection only changes border) */}
+          {showDrawerRoutesPanel && (
+            <div
+              data-testid="drawer-stream-routes-panel"
+              data-no-drawer-drag="true"
+              className="rounded-xl border border-slate-200/80 bg-white px-3.5 py-3 space-y-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-800 whitespace-nowrap">
+                  播放线路 ({drawerRouteList.length})
+                </span>
+                {(drawerHasOriginalRoute || drawerHasTranscodedRoute) && (
+                  <div className="flex items-center gap-1.5 text-[10px] whitespace-nowrap">
+                    {drawerHasOriginalRoute && (
+                      <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 font-medium text-emerald-800">
+                        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                        原画
+                      </span>
+                    )}
+                    {drawerHasTranscodedRoute && (
+                      <span className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200/80 px-1.5 py-0.5 font-medium text-amber-800">
+                        <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                        转码
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {drawerRouteList.map((opt, idx) => {
+                  const r = opt.route;
+                  const isActiveRoute =
+                    Boolean(effectiveStreamUrl) && effectiveStreamUrl === r.streamUrl;
+                  const variant = getStreamVariantInfo(
+                    r.streamUrl,
+                    r.serverLabel,
+                    r.statusText
+                  );
+                  const rMs = r.responseLatencyMs;
+                  const dotClass = r.playable ? 'bg-emerald-500' : 'bg-rose-500';
+                  return (
+                    <button
+                      key={`${r.streamUrl}-${opt.originalIdx}`}
+                      type="button"
+                      data-testid={`drawer-route-btn-${idx + 1}`}
+                      data-stream-variant={variant.kind}
+                      aria-pressed={isActiveRoute}
+                      disabled={!onSelectRoute}
+                      title={variant.reason || r.statusText || undefined}
+                      onClick={() => {
+                        if (onSelectRoute && !isActiveRoute) {
+                          onSelectRoute(opt);
+                        }
+                      }}
+                      className={`w-full min-w-0 flex items-center justify-between gap-2 rounded-lg border-[1.5px] px-2.5 py-2 text-left transition-[border-color,box-shadow] ${variant.chipFillClass} ${variant.chipTextClass} ${
+                        isActiveRoute
+                          ? variant.chipActiveBorderClass
+                          : variant.chipBorderClass
+                      } ${onSelectRoute && !isActiveRoute ? 'cursor-pointer active:scale-[0.99]' : 'cursor-default'}`}
+                    >
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${dotClass}`} />
+                        <span className="font-mono text-[11px] font-semibold shrink-0">
+                          #{idx + 1}
+                        </span>
+                        {variant.label && (
+                          <span
+                            className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] font-semibold leading-none ${variant.chipTagClass}`}
+                          >
+                            {variant.label}
+                          </span>
+                        )}
+                        <span className="truncate text-[11.5px] font-medium">
+                          {r.serverLabel}
+                        </span>
+                      </div>
+                      <div className="shrink-0 flex items-center gap-1">
+                        {r.videoSpec?.qualityLabel && (
+                          <span className="font-mono text-[10px] opacity-80">
+                            {r.videoSpec.qualityLabel}
+                          </span>
+                        )}
+                        {typeof rMs === 'number' ? (
+                          <span
+                            className={`font-mono text-[10px] ${
+                              getLatencyTone(rMs) === 'fast'
+                                ? 'text-emerald-700'
+                                : getLatencyTone(rMs) === 'medium'
+                                  ? 'text-amber-700'
+                                  : 'text-rose-700'
+                            }`}
+                          >
+                            {formatLatencyLabel(rMs)}
+                          </span>
+                        ) : !r.playable ? (
+                          <span className="text-[10px] font-medium text-rose-600">FAIL</span>
+                        ) : null}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {onSelectRoute && (
+                <p className="text-[10.5px] text-slate-400 leading-snug">
+                  点击可直接切换线路，色块固定区分原画 / 转码，仅边框标记当前选中
+                </p>
+              )}
             </div>
           )}
 
@@ -1159,6 +1316,14 @@ export function VideoDetailDrawer({
                 <span className="text-slate-500 shrink-0">直链类型</span>
                 <div className="sm:text-right space-y-1 min-w-0">
                   <div className="flex flex-wrap sm:justify-end items-center gap-1.5">
+                    {activeStreamVariant.label && (
+                      <span
+                        title={activeStreamVariant.reason}
+                        className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold leading-none ${activeStreamVariant.badgeClass}`}
+                      >
+                        {activeStreamVariant.label}
+                      </span>
+                    )}
                     <span className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold leading-none ${linkTypeBadgeClass}`}>
                       {linkTypeReasonParts.headline}
                     </span>

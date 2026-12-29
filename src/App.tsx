@@ -9,7 +9,12 @@ import {
   formatEpisodeBadgeLabel,
   normalizeComparableEpisodeUrl,
 } from './lib/seriesTemplate';
-import type { SeriesCatalog, SeriesEpisodeItem } from './types/cloudstream';
+import type {
+  DrawerStreamRouteOption,
+  SeriesCatalog,
+  SeriesEpisodeItem,
+} from './types/cloudstream';
+import { buildMediaProxyUrl } from './lib/clientExtract';
 import { SiteMemoryView } from './components/SiteMemoryView';
 import { RepoStudio } from './components/RepoStudio';
 import { AndroidImportGuide } from './components/AndroidImportGuide';
@@ -237,7 +242,13 @@ export default function App() {
     pendingMode?: boolean;
     pendingPhase?: 'sniffing' | 'verifying' | 'error';
     pendingMessage?: string;
+    routes?: DrawerStreamRouteOption[];
+    mediaProxyToken?: string;
+    baseTitle?: string;
   } | null>(null);
+  const [sessionRoutesById, setSessionRoutesById] = useState<
+    Record<string, { routes: DrawerStreamRouteOption[]; mediaProxyToken?: string; baseTitle?: string }>
+  >({});
   const [globalPlayerReady, setGlobalPlayerReady] = useState(false);
   useEffect(() => {
     setGlobalPlayerReady(false);
@@ -1496,6 +1507,9 @@ export default function App() {
     episodeLabel?: string;
     lineName?: string;
     seriesKey?: string;
+    routes?: DrawerStreamRouteOption[];
+    mediaProxyToken?: string;
+    baseTitle?: string;
   }) {
     if (!session.src || !/^(https?:\/\/|\/api\/|blob:)/i.test(session.src)) {
       showNotice('未能获取有效的播放直链，请重试');
@@ -1524,6 +1538,16 @@ export default function App() {
     if (matchedItem) {
       void prefetchPosterForHistoryItem(matchedItem);
     }
+    if (resolvedId && session.routes && session.routes.length > 0) {
+      setSessionRoutesById((prev) => ({
+        ...prev,
+        [resolvedId]: {
+          routes: session.routes!,
+          mediaProxyToken: session.mediaProxyToken,
+          baseTitle: session.baseTitle,
+        },
+      }));
+    }
     setHistoryDrawerOpen(false);
     setHistoryPlayerState({
       historyId: resolvedId,
@@ -1549,8 +1573,49 @@ export default function App() {
       siteId: session.siteId || matchedItem?.siteId,
       episodeLabel: session.episodeLabel || matchedItem?.episodeLabel,
       lineName: session.lineName || matchedItem?.lineName,
+      routes: session.routes,
+      mediaProxyToken: session.mediaProxyToken,
+      baseTitle: session.baseTitle,
     });
   }
+
+  const handleSwitchGlobalRoute = useCallback(
+    (option: DrawerStreamRouteOption) => {
+      setHistoryPlayerState((prev) => {
+        if (!prev) return prev;
+        const r = option.route;
+        const nextType = inferPlaybackStreamType(r.streamUrl, r.streamType);
+        const nextSrc = buildMediaProxyUrl(r.streamUrl, prev.mediaProxyToken, option.originalIdx);
+        const base = prev.baseTitle || prev.item?.title || prev.title.split(' · ')[0] || '影片';
+        const resumeSec =
+          prev.item && !prev.item.completed && prev.item.currentTimeSeconds >= 2
+            ? prev.item.currentTimeSeconds
+            : prev.initialSeekSeconds || 0;
+        const nextHeaders = r.capturedHeaders
+          ? {
+              ...(r.capturedHeaders.referer ? { referer: r.capturedHeaders.referer } : {}),
+              ...(r.capturedHeaders.origin ? { origin: r.capturedHeaders.origin } : {}),
+              ...(r.capturedHeaders.userAgent ? { userAgent: r.capturedHeaders.userAgent } : {}),
+              ...(r.capturedHeaders.cookie ? { cookie: r.capturedHeaders.cookie } : {}),
+            }
+          : prev.requestHeaders;
+        return {
+          ...prev,
+          src: nextSrc,
+          rawUrl: r.streamUrl,
+          streamType: nextType,
+          title: `${base} · ${r.serverLabel}`,
+          requestHeaders: nextHeaders,
+          embedUrl: r.embedUrl ?? prev.embedUrl,
+          lineName: r.serverLabel,
+          initialSeekSeconds: Math.max(0, resumeSec),
+          attemptedFallback: false,
+        };
+      });
+      showNotice(`已切换至线路「${option.route.serverLabel}」`);
+    },
+    []
+  );
 
   const handleSelectSeriesEpisode = useCallback(
     async (
@@ -2899,6 +2964,12 @@ export default function App() {
                         })
                     : undefined
                 }
+                routes={
+                  historyPlayerState.routes ||
+                  (activeId ? sessionRoutesById[activeId]?.routes : undefined)
+                }
+                activeStreamUrl={historyPlayerState.rawUrl}
+                onSelectRoute={handleSwitchGlobalRoute}
                 getDrawerTopPx={() => {
                   const panelTop = companionPanelRef.current
                     ? parseFloat(companionPanelRef.current.style.top)

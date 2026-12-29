@@ -216,6 +216,129 @@ export function shouldProactivelySniffStreamContainer(url: string): boolean {
   return false;
 }
 
+export type StreamVariantKind = 'original' | 'transcoded' | 'unknown';
+
+export interface StreamVariantInfo {
+  kind: StreamVariantKind;
+  /** Compact human label: '原画' | '转码' | '' */
+  label: string;
+  /** Explanation tooltip */
+  reason: string;
+  /** Fixed background color block class — NEVER overridden when selected */
+  chipFillClass: string;
+  /** Default unselected border class */
+  chipBorderClass: string;
+  /** Selected/active border + ring class (fill remains untouched) */
+  chipActiveBorderClass: string;
+  /** Text color class matching the fixed fill */
+  chipTextClass: string;
+  /** Compact inline tag inside route chips */
+  chipTagClass: string;
+  /** Badge class used in active-route detail & VideoDetailDrawer metadata */
+  badgeClass: string;
+  /** Small legend dot color */
+  dotClass: string;
+}
+
+function safeDecodeUrlForVariant(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Classifies a direct video link as original (`原画`) vs transcoded (`转码`) from URL query/path
+ * parameters (e.g. PikPak `category=original` / `category=transcoded`) and optional display hints
+ * (serverLabel, statusText, lineName, captureMethod).
+ */
+export function classifyStreamVariant(
+  url?: string | null,
+  ...hints: Array<string | undefined | null>
+): StreamVariantKind {
+  const rawUrl = (url || '').trim();
+  const decodedUrl = rawUrl ? safeDecodeUrlForVariant(rawUrl) : '';
+  const hintText = hints.filter((h): h is string => Boolean(h && h.trim())).join(' ');
+
+  // Check transcoded indicators first so explicit transcode markers always win.
+  if (
+    /[?&](?:category|type|mode|kind|profile|variant|fmt|quality|src)=transcod(?:e|ed|ing)\b/i.test(decodedUrl) ||
+    /[?&](?:transcode|transcoded|is_transcoded)=(?:1|true|yes)\b/i.test(decodedUrl) ||
+    /(?:^|\/|[_-])transcod(?:e|ed|ing)(?:\/|\?|$|[_-])/i.test(decodedUrl) ||
+    /(?:re-?encode|hls_transcode|x264_transcode)/i.test(decodedUrl) ||
+    /转码|转制|二次编码|压缩版|压制版|transcod(?:e|ed|ing)/i.test(hintText)
+  ) {
+    return 'transcoded';
+  }
+
+  // Check original/source indicators (avoiding generic HTTP `origin=` header collisions).
+  if (
+    /[?&](?:category|type|mode|kind|profile|variant|src)=(?:original|raw|source)\b/i.test(decodedUrl) ||
+    /[?&](?:is_original|original)=(?:1|true|yes)\b/i.test(decodedUrl) ||
+    /(?:^|\/)(?:original|raw|source)(?:\/|\?|$)/i.test(decodedUrl) ||
+    /原画|原始|源文件|未转码|直出原片|(?<![a-z])original(?![a-z])/i.test(hintText)
+  ) {
+    return 'original';
+  }
+
+  return 'unknown';
+}
+
+export function getStreamVariantInfo(
+  url?: string | null,
+  ...hints: Array<string | undefined | null>
+): StreamVariantInfo {
+  const kind = classifyStreamVariant(url, ...hints);
+  const rawUrl = (url || '').trim();
+  if (kind === 'original') {
+    const reason = /[?&]category=original\b/i.test(rawUrl)
+      ? '原始视频直链（category=original）'
+      : '原始视频线路（未转码标识）';
+    return {
+      kind,
+      label: '原画',
+      reason,
+      chipFillClass: 'bg-emerald-50',
+      chipBorderClass: 'border-emerald-200/90 hover:border-emerald-400',
+      chipActiveBorderClass: 'border-blue-600 ring-2 ring-blue-500/35 shadow-xs',
+      chipTextClass: 'text-emerald-950',
+      chipTagClass: 'bg-emerald-100/90 text-emerald-800',
+      badgeClass: 'bg-emerald-100/90 text-emerald-800 border border-emerald-200/80',
+      dotClass: 'bg-emerald-500',
+    };
+  }
+  if (kind === 'transcoded') {
+    const reason = /[?&]category=transcoded\b/i.test(rawUrl)
+      ? '转码视频直链（category=transcoded）'
+      : '转码视频线路（含转码说明/标识）';
+    return {
+      kind,
+      label: '转码',
+      reason,
+      chipFillClass: 'bg-amber-50',
+      chipBorderClass: 'border-amber-200/90 hover:border-amber-400',
+      chipActiveBorderClass: 'border-blue-600 ring-2 ring-blue-500/35 shadow-xs',
+      chipTextClass: 'text-amber-950',
+      chipTagClass: 'bg-amber-100/90 text-amber-800',
+      badgeClass: 'bg-amber-100/90 text-amber-800 border border-amber-200/80',
+      dotClass: 'bg-amber-500',
+    };
+  }
+  return {
+    kind: 'unknown',
+    label: '',
+    reason: '',
+    chipFillClass: 'bg-slate-50',
+    chipBorderClass: 'border-slate-200/90 hover:border-slate-400',
+    chipActiveBorderClass: 'border-blue-600 ring-2 ring-blue-500/35 shadow-xs',
+    chipTextClass: 'text-slate-800',
+    chipTagClass: 'bg-slate-200/70 text-slate-700',
+    badgeClass: 'bg-slate-100 text-slate-700 border border-slate-200/80',
+    dotClass: 'bg-slate-400',
+  };
+}
+
 export function formatContainerDisplayLabel(container: StreamContainerType): string {
   switch (container) {
     case 'mpegts':

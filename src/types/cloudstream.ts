@@ -177,6 +177,12 @@ export interface VerifiedStreamRoute {
   source: 'http-decrypt' | 'browser-sniff';
 }
 
+export interface DrawerStreamRouteOption {
+  route: VerifiedStreamRoute;
+  /** Index inside the original verification routes array (preserves media-proxy route lookup). */
+  originalIdx: number;
+}
+
 export interface VideoDetailMetadata {
   posterUrl?: string;
   posterFallbacks?: string[];
