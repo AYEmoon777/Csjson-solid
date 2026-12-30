@@ -29,6 +29,7 @@ import {
   RotateCcw,
   Search,
   ShieldCheck,
+  Star,
   Trash2,
   Unlock,
   Video,
@@ -45,6 +46,8 @@ import {
   type ExtractionErrorItem,
   type ExtractionToolStep,
   type PlaybackVerificationSummary,
+  type CatalogKeywordCategory,
+  type SavedCatalogKeyword,
   type SiteMemoryRecord,
   type TvType,
   type VerifiedStreamRoute,
@@ -149,12 +152,19 @@ import { StreamingVideoCatalogSection } from './StreamingVideoCatalogSection';
 import { VideoPreviewReel } from './VideoPreviewReel';
 import { VideoSliceStrip } from './VideoSliceStrip';
 import {
+  isLikelyMultiVideoListingUrl,
   parsePikPakShareUrl,
   streamMultiVideoCatalog,
   type CatalogBreadcrumb,
   type CatalogVideoItem,
   type MultiVideoCatalogMeta,
 } from '../lib/multiVideoCatalog';
+import {
+  extractCatalogKeywordsStreaming,
+  mergeCatalogKeywords,
+  normalizeCatalogUrlKey,
+  type StreamingKeywordProgress,
+} from '../lib/catalogKeywords';
 import { getNativeHttpClient } from '../lib/hlsNativeBridge';
 import {
   generateVideoPreviewReel,
@@ -175,6 +185,8 @@ import { matchEpisodeLocation, mergeSeriesCatalogs } from '../lib/seriesTemplate
 import { deriveSeriesKey, findWatchHistoryMatch } from '../lib/watchHistory';
 import {
   findMatchingSiteMemory,
+  getSavedKeywordsForSiteUrl,
+  isCatalogUrlFavorited,
   isSitePlayableVerified,
   isSitePlaybackTrailerOnly,
   isSiteSearchVerified,
@@ -258,6 +270,25 @@ interface ExtractorWorkbenchProps {
   onConsumePendingAutoRun?: () => void;
   onMemorizeSite?: (site: ExtractedSiteProfile) => void;
   onSyncSiteMemorySearch?: (site: ExtractedSiteProfile) => void;
+  onToggleFavoriteCatalogUrl?: (input: {
+    url: string;
+    site?: ExtractedSiteProfile | null;
+    title?: string;
+  }) => { favorited: boolean };
+  onUpsertCatalogKeywords?: (input: {
+    siteUrl: string;
+    sourceUrl: string;
+    site?: ExtractedSiteProfile | null;
+    keywords: SavedCatalogKeyword[];
+  }) => void;
+  onRemoveCatalogKeywords?: (input: {
+    recordId?: string;
+    siteUrl?: string;
+    sourceUrl?: string;
+    terms?: string[];
+    category?: CatalogKeywordCategory;
+    clearAll?: boolean;
+  }) => void;
   onGoToMemory?: () => void;
   globalProxyEnabled?: boolean;
   onToggleSiteProxy?: (siteId: string) => void;
@@ -348,6 +379,9 @@ export function ExtractorWorkbench({
   onConsumePendingAutoRun,
   onMemorizeSite,
   onSyncSiteMemorySearch,
+  onToggleFavoriteCatalogUrl,
+  onUpsertCatalogKeywords,
+  onRemoveCatalogKeywords,
   onGoToMemory,
   globalProxyEnabled = false,
   onToggleSiteProxy,
@@ -411,6 +445,16 @@ export function ExtractorWorkbench({
       );
       if (hitSite) {
         onSelectSite(hitSite.id);
+      }
+      if (
+        parsePikPakShareUrl(pendingHistoryInspect.detailUrl) ||
+        isLikelyMultiVideoListingUrl(pendingHistoryInspect.detailUrl)
+      ) {
+        startStreamingMultiVideoCatalog(
+          pendingHistoryInspect.detailUrl,
+          hitSite || selectedSite,
+          { force: true }
+        );
       }
     }
     onConsumePendingHistoryInspect?.();
@@ -604,15 +648,150 @@ export function ExtractorWorkbench({
   const [catalogMeta, setCatalogMeta] = useState<MultiVideoCatalogMeta | null>(null);
   const [catalogSourceUrl, setCatalogSourceUrl] = useState<string>('');
   const [selectedCatalogItemId, setSelectedCatalogItemId] = useState<string | null>(null);
+  const [catalogKeywords, setCatalogKeywords] = useState<SavedCatalogKeyword[]>([]);
+  const [catalogKwProgress, setCatalogKwProgress] = useState<StreamingKeywordProgress | null>(null);
+  const [favBurst, setFavBurst] = useState<'none' | 'fav' | 'unfav'>('none');
+  const [favHint, setFavHint] = useState<string | null>(null);
   const catalogAbortRef = useRef<AbortController | null>(null);
+  const catalogKwAbortRef = useRef<AbortController | null>(null);
+  const lastFavTapRef = useRef<number>(0);
+  const favHintTimerRef = useRef<number | null>(null);
+  const favBurstTimerRef = useRef<number | null>(null);
   const lastAutoCatalogUrlRef = useRef<string>('');
+  const lastKwExtractSignatureRef = useRef<string>('');
   const playbackDetailSectionRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     return () => {
       catalogAbortRef.current?.abort();
+      catalogKwAbortRef.current?.abort();
+      if (favHintTimerRef.current) window.clearTimeout(favHintTimerRef.current);
+      if (favBurstTimerRef.current) window.clearTimeout(favBurstTimerRef.current);
     };
   }, []);
+
+  const isVerifyUrlFavorited = useMemo(
+    () => isCatalogUrlFavorited(memoryRecords, verifyDetailUrl),
+    [memoryRecords, verifyDetailUrl]
+  );
+
+  const canFavoriteVerifyUrl = useMemo(() => {
+    const trimmed = verifyDetailUrl.trim();
+    if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
+    if (isVerifyUrlFavorited) return true;
+    if (parsePikPakShareUrl(trimmed) || isLikelyMultiVideoListingUrl(trimmed)) return true;
+    if (
+      catalogItems.length >= 2 &&
+      catalogSourceUrl &&
+      normalizeCatalogUrlKey(trimmed) === normalizeCatalogUrlKey(catalogSourceUrl)
+    ) {
+      return true;
+    }
+    try {
+      const u = new URL(trimmed);
+      const cleanPath = u.pathname.replace(/\/+$/, '');
+      if (!cleanPath || /^\/(?:index|home|videos?|movies?|list|category|catalog|s)$/i.test(cleanPath)) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }, [verifyDetailUrl, isVerifyUrlFavorited, catalogItems.length, catalogSourceUrl]);
+
+  function flashFavHint(msg: string, ms = 1800) {
+    setFavHint(msg);
+    if (favHintTimerRef.current) window.clearTimeout(favHintTimerRef.current);
+    favHintTimerRef.current = window.setTimeout(() => setFavHint(null), ms);
+  }
+
+  function handleFavoriteIconClick() {
+    const trimmed = verifyDetailUrl.trim();
+    if (!trimmed || !onToggleFavoriteCatalogUrl) return;
+    const now = Date.now();
+    if (now - lastFavTapRef.current <= 360) {
+      lastFavTapRef.current = 0;
+      const res = onToggleFavoriteCatalogUrl({
+        url: trimmed,
+        site: selectedSite,
+        title:
+          (catalogSourceUrl &&
+            normalizeCatalogUrlKey(trimmed) === normalizeCatalogUrlKey(catalogSourceUrl) &&
+            catalogMeta?.title) ||
+          selectedSite?.name ||
+          undefined,
+      });
+      setFavBurst(res.favorited ? 'fav' : 'unfav');
+      if (favBurstTimerRef.current) window.clearTimeout(favBurstTimerRef.current);
+      favBurstTimerRef.current = window.setTimeout(() => setFavBurst('none'), 520);
+      flashFavHint(res.favorited ? '已收藏到记忆库' : '已取消收藏', 2200);
+    } else {
+      lastFavTapRef.current = now;
+      flashFavHint(isVerifyUrlFavorited ? '双击取消收藏' : '双击收藏此网址', 1400);
+    }
+  }
+
+  // Seed previously persisted keywords when switching catalog source URL
+  useEffect(() => {
+    if (!catalogSourceUrl) {
+      catalogKwAbortRef.current?.abort();
+      setCatalogKeywords([]);
+      setCatalogKwProgress(null);
+      lastKwExtractSignatureRef.current = '';
+      return;
+    }
+    const saved = getSavedKeywordsForSiteUrl(
+      memoryRecords,
+      selectedSite?.mainUrl || '',
+      catalogSourceUrl
+    );
+    setCatalogKeywords(saved);
+    lastKwExtractSignatureRef.current = '';
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalogSourceUrl]);
+
+  // Incrementally extract & classify keywords from catalog titles in non-blocking chunks
+  useEffect(() => {
+    if (!catalogSourceUrl || catalogItems.length < 2) return;
+    const normKey = normalizeCatalogUrlKey(catalogSourceUrl);
+    const sig = `${normKey}::${catalogItems.length}::${catalogMeta?.isStreaming ? 's' : 'd'}`;
+    if (lastKwExtractSignatureRef.current === sig) return;
+
+    const timer = window.setTimeout(() => {
+      catalogKwAbortRef.current?.abort();
+      const controller = new AbortController();
+      catalogKwAbortRef.current = controller;
+      lastKwExtractSignatureRef.current = sig;
+
+      const titles = catalogItems.map((it) => it.title).filter(Boolean);
+      const siteUrlForSave = selectedSite?.mainUrl || catalogSourceUrl;
+      const siteSnap = selectedSite;
+
+      void extractCatalogKeywordsStreaming(titles, catalogSourceUrl, {
+        batchSize: 20,
+        signal: controller.signal,
+        onBatch: (batchKws, progress) => {
+          if (controller.signal.aborted) return;
+          setCatalogKwProgress(progress);
+          setCatalogKeywords((prev) => mergeCatalogKeywords(prev, batchKws, 360));
+        },
+      }).then((finalKws) => {
+        if (controller.signal.aborted || finalKws.length === 0) return;
+        setCatalogKwProgress({ processed: titles.length, total: titles.length, isExtracting: false });
+        if (!catalogMeta?.isStreaming && onUpsertCatalogKeywords) {
+          onUpsertCatalogKeywords({
+            siteUrl: siteUrlForSave,
+            sourceUrl: catalogSourceUrl,
+            site: siteSnap,
+            keywords: finalKws,
+          });
+        }
+      });
+    }, catalogMeta?.isStreaming ? 240 : 60);
+
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalogSourceUrl, catalogItems.length, catalogMeta?.isStreaming]);
 
   useEffect(() => {
     if (!isNativeGestureControlAvailable()) return;
@@ -7227,41 +7406,97 @@ export function ExtractorWorkbench({
                             </button>
                           )}
                         </div>
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <input
-                            type="url"
-                            value={verifyDetailUrl}
-                            onChange={(e) => setVerifyDetailUrl(e.target.value)}
-                            placeholder="可选：指定单部详情页 URL（会覆盖片名）"
-                            className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:border-blue-600 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            data-testid="copy-detail-url-btn"
-                            disabled={!verifyDetailUrl.trim()}
-                            onClick={() => void handleCopyDetailUrl()}
-                            title={verifyDetailUrl.trim() ? '复制视频播放页地址' : '暂无可复制地址'}
-                            className={`shrink-0 inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                              copiedDetailUrl
-                                ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
-                                : 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
-                            }`}
-                          >
-                            {copiedDetailUrl ? (
-                              <Check className="h-3 w-3 shrink-0" />
-                            ) : (
-                              <Copy className="h-3 w-3 shrink-0" />
-                            )}
-                            <span>{copiedDetailUrl ? '已复制' : '复制'}</span>
-                          </button>
-                          {verifyDetailUrl.trim() && (
+                        <div className="flex flex-col gap-1 min-w-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <div className="relative flex-1 min-w-0">
+                              <input
+                                type="url"
+                                data-testid="verify-detail-url-input"
+                                data-favorited={isVerifyUrlFavorited ? 'true' : 'false'}
+                                value={verifyDetailUrl}
+                                onChange={(e) => setVerifyDetailUrl(e.target.value)}
+                                placeholder="可选：指定单部详情页或主页/多视频列表 URL"
+                                className={`w-full rounded-md border px-2.5 py-1.5 text-xs font-mono focus:outline-none transition-[border-color,background-color,box-shadow] duration-300 ${
+                                  canFavoriteVerifyUrl ? 'pr-8' : ''
+                                } ${
+                                  isVerifyUrlFavorited
+                                    ? 'border-amber-400 bg-amber-50/75 text-amber-950 ring-2 ring-amber-300/50 focus:border-amber-500'
+                                    : 'border-slate-300 bg-white text-slate-900 focus:border-blue-600'
+                                }`}
+                              />
+                              {canFavoriteVerifyUrl && onToggleFavoriteCatalogUrl && (
+                                <button
+                                  type="button"
+                                  data-testid="verify-url-favorite-btn"
+                                  aria-label={isVerifyUrlFavorited ? '双击取消收藏此网址' : '双击收藏此网址'}
+                                  aria-pressed={isVerifyUrlFavorited}
+                                  title={isVerifyUrlFavorited ? '已收藏到记忆库 · 双击取消收藏' : '双击收藏此主页/视频列表网址'}
+                                  onClick={handleFavoriteIconClick}
+                                  className={`absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex h-6 w-6 items-center justify-center rounded-md transition-colors duration-200 ${
+                                    isVerifyUrlFavorited
+                                      ? 'text-amber-500 hover:bg-amber-100/80'
+                                      : 'text-slate-400 hover:text-amber-500 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  {favBurst !== 'none' && (
+                                    <span
+                                      aria-hidden="true"
+                                      className={`pointer-events-none absolute inset-0 rounded-full border-2 animate-sf-fav-ring ${
+                                        favBurst === 'fav' ? 'border-amber-400' : 'border-slate-400'
+                                      }`}
+                                    />
+                                  )}
+                                  <Star
+                                    className={`h-3.5 w-3.5 transition-all duration-200 ${
+                                      isVerifyUrlFavorited ? 'fill-amber-400 text-amber-500' : ''
+                                    } ${favBurst !== 'none' ? 'animate-sf-fav-pop' : ''}`}
+                                  />
+                                </button>
+                              )}
+                            </div>
                             <button
                               type="button"
-                              onClick={() => setVerifyDetailUrl('')}
-                              className="shrink-0 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200 whitespace-nowrap"
+                              data-testid="copy-detail-url-btn"
+                              disabled={!verifyDetailUrl.trim()}
+                              onClick={() => void handleCopyDetailUrl()}
+                              title={verifyDetailUrl.trim() ? '复制视频播放页地址' : '暂无可复制地址'}
+                              className={`shrink-0 inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-[11px] font-medium whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                                copiedDetailUrl
+                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                                  : 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              }`}
                             >
-                              清空
+                              {copiedDetailUrl ? (
+                                <Check className="h-3 w-3 shrink-0" />
+                              ) : (
+                                <Copy className="h-3 w-3 shrink-0" />
+                              )}
+                              <span>{copiedDetailUrl ? '已复制' : '复制'}</span>
                             </button>
+                            {verifyDetailUrl.trim() && (
+                              <button
+                                type="button"
+                                onClick={() => setVerifyDetailUrl('')}
+                                className="shrink-0 rounded-md border border-slate-200 bg-slate-100 px-2 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200 whitespace-nowrap"
+                              >
+                                清空
+                              </button>
+                            )}
+                          </div>
+                          {favHint && (
+                            <div
+                              role="status"
+                              className={`flex items-center gap-1 text-[10.5px] font-medium transition-opacity duration-200 ${
+                                isVerifyUrlFavorited ? 'text-amber-700' : 'text-slate-500'
+                              }`}
+                            >
+                              <Star
+                                className={`h-2.5 w-2.5 ${
+                                  isVerifyUrlFavorited ? 'fill-amber-400 text-amber-500' : 'text-slate-400'
+                                }`}
+                              />
+                              <span>{favHint}</span>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -7396,6 +7631,31 @@ export function ExtractorWorkbench({
                       siteUrl={catalogSourceUrl || selectedSite.mainUrl}
                       useProxy={isSiteProxyEnabled(selectedSite)}
                       resolvedPosters={resolvedPosters}
+                      keywords={catalogKeywords}
+                      keywordProgress={catalogKwProgress}
+                      onDeleteKeywords={(opts) => {
+                        const targetSrc = opts.sourceUrl || catalogSourceUrl;
+                        const termSet = opts.terms?.length
+                          ? new Set(opts.terms.map((t) => t.trim().toLowerCase()))
+                          : null;
+                        setCatalogKeywords((prev) =>
+                          prev.filter((k) => {
+                            if (opts.clearAll) return false;
+                            if (opts.category && k.category === opts.category && !termSet) return false;
+                            if (termSet && termSet.has(k.term.trim().toLowerCase())) {
+                              if (!opts.category || k.category === opts.category) return false;
+                            }
+                            return true;
+                          })
+                        );
+                        onRemoveCatalogKeywords?.({
+                          siteUrl: selectedSite.mainUrl,
+                          sourceUrl: targetSrc,
+                          terms: opts.terms,
+                          category: opts.category,
+                          clearAll: opts.clearAll,
+                        });
+                      }}
                       onSelectVideo={handleSelectCatalogVideo}
                       onOpenFolder={handleOpenCatalogFolder}
                       onNavigateBreadcrumb={handleNavigateCatalogBreadcrumb}

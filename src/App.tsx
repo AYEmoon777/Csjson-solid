@@ -130,12 +130,17 @@ import {
   loadSiteMemoryRecords,
   normalizeSiteHost,
   recordStreamLinkProfileInMemory,
+  removeCatalogKeywordsInMemory,
+  removeFavoriteCatalogUrlInMemory,
   removeSiteMemoryRecord,
   saveSiteMemoryRecords,
   syncSiteSearchStatusToMemory,
   syncWorkspaceSitesToMemory,
+  toggleFavoriteCatalogUrlInMemory,
+  upsertCatalogKeywordsInMemory,
   upsertSiteMemoryRecord,
 } from './lib/siteMemory';
+import type { CatalogKeywordCategory, SavedCatalogKeyword } from './types/cloudstream';
 import {
   analyzeStreamLink,
   chooseFastRecoveryPhase,
@@ -1278,13 +1283,69 @@ export default function App() {
     showNotice(`已从历史记忆库调用「${record.name}」的完整方案组合到当前工坊`);
   }
 
-  function handleRunAutoVerifyFromMemory(record: SiteMemoryRecord) {
+  function handleRunAutoVerifyFromMemory(record: SiteMemoryRecord, overrideDetailUrl?: string) {
     setActiveTab('extractor');
+    if (overrideDetailUrl) {
+      setPendingHistoryInspect({
+        detailUrl: overrideDetailUrl,
+        siteUrl: record.mainUrl,
+        triggerId: Date.now(),
+      });
+      return;
+    }
     setPendingAutoRun({
       url: record.mainUrl,
       query: record.testedTitle,
       triggerId: Date.now(),
     });
+  }
+
+  function handleToggleFavoriteCatalogUrl(input: {
+    url: string;
+    site?: ExtractedSiteProfile | null;
+    title?: string;
+  }): { favorited: boolean } {
+    const res = toggleFavoriteCatalogUrlInMemory(siteMemoryRecords, input);
+    setSiteMemoryRecords(res.records);
+    showNotice(
+      res.favorited
+        ? '已收藏此网址到网站记忆库（支持导入导出）'
+        : '已从网站记忆库取消收藏'
+    );
+    return { favorited: res.favorited };
+  }
+
+  function handleRemoveFavoriteCatalogUrl(recordId: string, url: string) {
+    setSiteMemoryRecords((prev) => removeFavoriteCatalogUrlInMemory(prev, recordId, url));
+    showNotice('已取消收藏该目录网址');
+  }
+
+  function handleUpsertCatalogKeywords(input: {
+    siteUrl: string;
+    sourceUrl: string;
+    site?: ExtractedSiteProfile | null;
+    keywords: SavedCatalogKeyword[];
+  }) {
+    if (!input.keywords.length) return;
+    setSiteMemoryRecords((prev) => upsertCatalogKeywordsInMemory(prev, input));
+  }
+
+  function handleRemoveCatalogKeywords(input: {
+    recordId?: string;
+    siteUrl?: string;
+    sourceUrl?: string;
+    terms?: string[];
+    category?: CatalogKeywordCategory;
+    clearAll?: boolean;
+  }) {
+    setSiteMemoryRecords((prev) => removeCatalogKeywordsInMemory(prev, input));
+    if (input.clearAll) {
+      showNotice('已清空已保存的关键词');
+    } else if (input.category && !input.terms?.length) {
+      showNotice('已删除该分类下的关键词');
+    } else if (input.terms && input.terms.length > 1) {
+      showNotice(`已删除 ${input.terms.length} 个关键词`);
+    }
   }
 
   function handleDeleteMemoryRecord(id: string) {
@@ -2949,6 +3010,9 @@ export default function App() {
             onConsumePendingAutoRun={() => setPendingAutoRun(null)}
             onMemorizeSite={handleMemorizeSite}
             onSyncSiteMemorySearch={handleSyncSiteMemorySearch}
+            onToggleFavoriteCatalogUrl={handleToggleFavoriteCatalogUrl}
+            onUpsertCatalogKeywords={handleUpsertCatalogKeywords}
+            onRemoveCatalogKeywords={handleRemoveCatalogKeywords}
             onGoToMemory={() => handleSelectTab('memory')}
             globalProxyEnabled={proxyConfig.enabled}
             onToggleSiteProxy={handleToggleSiteProxy}
@@ -3134,6 +3198,8 @@ export default function App() {
             onApplyToWorkspace={handleApplyMemoryToWorkspace}
             onRunAutoVerify={handleRunAutoVerifyFromMemory}
             onDeleteRecord={handleDeleteMemoryRecord}
+            onRemoveFavoriteUrl={handleRemoveFavoriteCatalogUrl}
+            onRemoveCatalogKeywords={handleRemoveCatalogKeywords}
             onGoToExtractor={() => handleSelectTab('extractor')}
             globalProxyEnabled={proxyConfig.enabled}
             unsyncedVerifiedCount={unsyncedVerifiedCount}

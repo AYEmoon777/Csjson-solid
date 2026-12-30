@@ -1,8 +1,12 @@
 import type {
+  CatalogKeywordCategory,
+  CatalogKeywordLang,
   CategoryEntry,
   DynamicPlayerConfig,
   ExtractedSelectors,
   ExtractedSiteProfile,
+  FavoriteCatalogUrlEntry,
+  SavedCatalogKeyword,
   SearchRuleConfig,
   SiteMemoryExportBundle,
   SiteMemoryRecord,
@@ -17,6 +21,7 @@ import {
   sanitizeSiteStreamLinkProfile,
   type StreamLinkAnalysis,
 } from './streamLinkProfile.ts';
+import { mergeCatalogKeywords, normalizeCatalogUrlKey } from './catalogKeywords.ts';
 
 export const SITE_MEMORY_STORAGE_KEY = 'cloudstream_forge_site_memory_v1';
 
@@ -49,6 +54,17 @@ const VALID_TV_TYPES = new Set<TvType>([
   'Cartoon',
   'Others',
 ]);
+
+const VALID_KEYWORD_CATEGORIES = new Set<CatalogKeywordCategory>([
+  'code',
+  'person',
+  'movie',
+  'tv',
+  'anime',
+  'keyword',
+]);
+
+const VALID_KEYWORD_LANGS = new Set<CatalogKeywordLang>(['zh', 'en', 'ja', 'mixed']);
 
 export interface NormalizedSiteHost {
   domain: string;
@@ -410,6 +426,12 @@ export function buildMemoryRecordFromSite(
     bestStreamType: pv.bestStreamType,
     requiresReferer,
     ...(existing?.streamLinkProfile ? { streamLinkProfile: existing.streamLinkProfile } : {}),
+    ...(existing?.favoriteCatalogUrls && existing.favoriteCatalogUrls.length > 0
+      ? { favoriteCatalogUrls: existing.favoriteCatalogUrls }
+      : {}),
+    ...(existing?.catalogKeywords && existing.catalogKeywords.length > 0
+      ? { catalogKeywords: existing.catalogKeywords }
+      : {}),
     solutionSummary,
     testedTitle: pv.testedTitle || existing?.testedTitle,
     testedDetailUrl: pv.testedDetailUrl || existing?.testedDetailUrl,
@@ -752,6 +774,8 @@ export function searchSiteMemoryRecords(
       rec.testedTitle || '',
       rec.notes || '',
       ...(rec.decryptionMethods || []),
+      ...(rec.favoriteCatalogUrls || []).map((f) => `${f.title || ''} ${f.url}`),
+      ...(rec.catalogKeywords || []).map((k) => k.term),
       rec.bestStreamType || '',
     ]
       .join(' ')
@@ -809,6 +833,96 @@ function sanitizeCategories(raw: unknown): CategoryEntry[] {
     }
   }
   return list;
+}
+
+function sanitizeFavoriteCatalogUrls(raw: unknown): FavoriteCatalogUrlEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const byKey = new Map<string, FavoriteCatalogUrlEntry>();
+  const now = new Date().toISOString();
+  for (const item of raw.slice(0, 200)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawUrl = typeof rec.url === 'string' ? rec.url.trim() : '';
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) continue;
+    const norm = normalizeCatalogUrlKey(rawUrl);
+    if (!norm) continue;
+    const title =
+      typeof rec.title === 'string' && rec.title.trim()
+        ? rec.title.trim().slice(0, 140)
+        : undefined;
+    const addedAt =
+      typeof rec.addedAt === 'string' && !Number.isNaN(Date.parse(rec.addedAt))
+        ? rec.addedAt
+        : now;
+    byKey.set(norm, {
+      url: rawUrl.slice(0, 600),
+      ...(title ? { title } : {}),
+      addedAt,
+    });
+  }
+  return Array.from(byKey.values()).sort(
+    (a, b) => (Date.parse(b.addedAt) || 0) - (Date.parse(a.addedAt) || 0)
+  );
+}
+
+function sanitizeCatalogKeywords(raw: unknown): SavedCatalogKeyword[] {
+  if (!Array.isArray(raw)) return [];
+  const list: SavedCatalogKeyword[] = [];
+  const now = new Date().toISOString();
+  for (const item of raw.slice(0, 600)) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const term = typeof rec.term === 'string' ? rec.term.trim().slice(0, 60) : '';
+    const sourceUrl =
+      typeof rec.sourceUrl === 'string' ? normalizeCatalogUrlKey(rec.sourceUrl) : '';
+    const category =
+      typeof rec.category === 'string' && VALID_KEYWORD_CATEGORIES.has(rec.category as CatalogKeywordCategory)
+        ? (rec.category as CatalogKeywordCategory)
+        : 'keyword';
+    const lang =
+      typeof rec.lang === 'string' && VALID_KEYWORD_LANGS.has(rec.lang as CatalogKeywordLang)
+        ? (rec.lang as CatalogKeywordLang)
+        : 'mixed';
+    const count =
+      typeof rec.count === 'number' && Number.isFinite(rec.count)
+        ? Math.max(1, Math.floor(rec.count))
+        : 1;
+    const addedAt =
+      typeof rec.addedAt === 'string' && !Number.isNaN(Date.parse(rec.addedAt))
+        ? rec.addedAt
+        : now;
+    if (term && sourceUrl) {
+      list.push({ term, category, lang, sourceUrl, count, addedAt });
+    }
+  }
+  return mergeCatalogKeywords([], list, 400);
+}
+
+function mergeFavoriteCatalogUrls(
+  a?: FavoriteCatalogUrlEntry[],
+  b?: FavoriteCatalogUrlEntry[]
+): FavoriteCatalogUrlEntry[] {
+  const byKey = new Map<string, FavoriteCatalogUrlEntry>();
+  for (const item of [...(a || []), ...(b || [])]) {
+    if (!item?.url) continue;
+    const key = normalizeCatalogUrlKey(item.url);
+    if (!key) continue;
+    const prev = byKey.get(key);
+    if (!prev) {
+      byKey.set(key, item);
+    } else {
+      const prevTs = Date.parse(prev.addedAt) || 0;
+      const curTs = Date.parse(item.addedAt) || 0;
+      byKey.set(key, {
+        url: curTs >= prevTs ? item.url : prev.url,
+        title: item.title || prev.title,
+        addedAt: curTs >= prevTs ? item.addedAt : prev.addedAt,
+      });
+    }
+  }
+  return Array.from(byKey.values())
+    .sort((x, y) => (Date.parse(y.addedAt) || 0) - (Date.parse(x.addedAt) || 0))
+    .slice(0, 200);
 }
 
 export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
@@ -961,6 +1075,14 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
     ...(sanitizeSiteStreamLinkProfile(obj.streamLinkProfile)
       ? { streamLinkProfile: sanitizeSiteStreamLinkProfile(obj.streamLinkProfile) }
       : {}),
+    ...(() => {
+      const favs = sanitizeFavoriteCatalogUrls(obj.favoriteCatalogUrls);
+      return favs.length > 0 ? { favoriteCatalogUrls: favs } : {};
+    })(),
+    ...(() => {
+      const kws = sanitizeCatalogKeywords(obj.catalogKeywords);
+      return kws.length > 0 ? { catalogKeywords: kws } : {};
+    })(),
     solutionSummary,
     ...(typeof obj.testedTitle === 'string' && obj.testedTitle.trim()
       ? { testedTitle: obj.testedTitle.trim().slice(0, 200) }
@@ -968,12 +1090,16 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
     ...(safeDetailUrl ? { testedDetailUrl: safeDetailUrl } : {}),
     playableCount:
       typeof obj.playableCount === 'number' && Number.isFinite(obj.playableCount)
-        ? Math.max(1, Math.floor(obj.playableCount))
-        : 1,
+        ? Math.max(obj.playbackVerified === false ? 0 : 1, Math.floor(obj.playableCount))
+        : obj.playbackVerified === false
+          ? 0
+          : 1,
     totalRoutesTested:
       typeof obj.totalRoutesTested === 'number' && Number.isFinite(obj.totalRoutesTested)
-        ? Math.max(1, Math.floor(obj.totalRoutesTested))
-        : 1,
+        ? Math.max(obj.playbackVerified === false ? 0 : 1, Math.floor(obj.totalRoutesTested))
+        : obj.playbackVerified === false
+          ? 0
+          : 1,
     searchVerified:
       typeof obj.searchVerified === 'boolean'
         ? obj.searchVerified
@@ -983,7 +1109,9 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
     summaryText:
       typeof obj.summaryText === 'string' && obj.summaryText.trim()
         ? obj.summaryText.trim().slice(0, 240)
-        : '导入的历史已验证方案',
+        : obj.playbackVerified === false
+          ? '已收藏目录 / 关键词记忆'
+          : '导入的历史已验证方案',
     firstMemorizedAt:
       typeof obj.firstMemorizedAt === 'string' && !Number.isNaN(Date.parse(obj.firstMemorizedAt))
         ? obj.firstMemorizedAt
@@ -994,8 +1122,10 @@ export function sanitizeImportedRecord(raw: unknown): SiteMemoryRecord | null {
         : now,
     successCount:
       typeof obj.successCount === 'number' && Number.isFinite(obj.successCount)
-        ? Math.max(1, Math.floor(obj.successCount))
-        : 1,
+        ? Math.max(obj.playbackVerified === false ? 0 : 1, Math.floor(obj.successCount))
+        : obj.playbackVerified === false
+          ? 0
+          : 1,
     ...(typeof obj.notes === 'string' && obj.notes.trim()
       ? { notes: obj.notes.trim().slice(0, 300) }
       : {}),
@@ -1090,11 +1220,22 @@ export function mergeSiteMemoryRecords(
       prev.streamLinkProfile,
       inc.streamLinkProfile
     );
+    const mergedFavorites = mergeFavoriteCatalogUrls(
+      prev.favoriteCatalogUrls,
+      inc.favoriteCatalogUrls
+    );
+    const mergedKeywords = mergeCatalogKeywords(
+      prev.catalogKeywords || [],
+      inc.catalogKeywords || [],
+      400
+    );
     byDomain.set(inc.domain, {
       ...older,
       ...newer,
       ...(mergedIgnoredHosts.length > 0 ? { ignoredStreamHosts: mergedIgnoredHosts } : {}),
       ...(mergedStreamLinkProfile ? { streamLinkProfile: mergedStreamLinkProfile } : {}),
+      ...(mergedFavorites.length > 0 ? { favoriteCatalogUrls: mergedFavorites } : {}),
+      ...(mergedKeywords.length > 0 ? { catalogKeywords: mergedKeywords } : {}),
       searchVerified: mergedSearchVerified,
       playbackVerified: mergedPlaybackVerified,
       firstMemorizedAt:
@@ -1108,4 +1249,229 @@ export function mergeSiteMemoryRecords(
   return Array.from(byDomain.values()).sort(
     (a, b) => (Date.parse(b.lastVerifiedAt) || 0) - (Date.parse(a.lastVerifiedAt) || 0)
   );
+}
+
+function createSkeletonMemoryRecord(
+  siteUrl: string,
+  site?: ExtractedSiteProfile | null
+): SiteMemoryRecord | null {
+  const host = normalizeSiteHost(siteUrl || site?.mainUrl || '');
+  if (!host) return null;
+  const now = new Date().toISOString();
+  return {
+    id: `mem_${host.domain.replace(/[^a-z0-9]/g, '_')}`,
+    domain: host.domain,
+    rootDomain: host.rootDomain,
+    mainUrl: host.origin,
+    name: site?.name?.trim() || host.domain,
+    internalName: site?.internalName?.trim() || host.domain.replace(/\W+/g, ''),
+    description: site?.description?.trim() || '',
+    language: site?.language || 'zh',
+    iconUrl: site?.iconUrl || '',
+    cmsType: site?.cmsType || 'Custom',
+    tvTypes: site?.tvTypes && site.tvTypes.length > 0 ? site.tvTypes : ['Movie'],
+    searchUrlTemplate: site?.searchUrlTemplate || '',
+    selectors: site?.selectors
+      ? { ...site.selectors }
+      : {
+          listItem: '',
+          title: '',
+          link: 'a[href]',
+          poster: 'img',
+          posterAttr: 'src',
+          badge: '',
+          episodeItem: '',
+          playerIframe: 'iframe[src]',
+        },
+    categories: site?.categories ? site.categories.slice(0, 40) : [],
+    streamHints: site?.streamHints
+      ? { ...site.streamHints, iframeHosts: [...(site.streamHints.iframeHosts || [])] }
+      : { hasM3u8: false, hasMp4: false, iframeHosts: [], playerPattern: '' },
+    decryptionMethods: [],
+    solutionSummary: '目录收藏与关键词记忆（待验证播放）',
+    playableCount: 0,
+    totalRoutesTested: 0,
+    searchVerified: Boolean(site?.searchConfig?.verified),
+    playbackVerified: false,
+    summaryText: '已收藏目录 / 关键词记忆',
+    firstMemorizedAt: now,
+    lastVerifiedAt: now,
+    successCount: 0,
+  };
+}
+
+export function isCatalogUrlFavorited(
+  records: SiteMemoryRecord[],
+  rawUrl: string
+): boolean {
+  const norm = normalizeCatalogUrlKey(rawUrl);
+  if (!norm) return false;
+  return records.some((rec) =>
+    (rec.favoriteCatalogUrls || []).some((f) => normalizeCatalogUrlKey(f.url) === norm)
+  );
+}
+
+export function getSavedKeywordsForSiteUrl(
+  records: SiteMemoryRecord[],
+  siteUrl: string,
+  sourceUrl?: string
+): SavedCatalogKeyword[] {
+  const normSource = sourceUrl ? normalizeCatalogUrlKey(sourceUrl) : '';
+  const host = normalizeSiteHost(sourceUrl || siteUrl);
+  const rec = host
+    ? records.find((r) => r.domain === host.domain) ||
+      records.find((r) => r.rootDomain === host.rootDomain)
+    : undefined;
+  if (!rec || !rec.catalogKeywords?.length) return [];
+  if (!normSource) return rec.catalogKeywords;
+  return rec.catalogKeywords.filter((k) => normalizeCatalogUrlKey(k.sourceUrl) === normSource);
+}
+
+export function toggleFavoriteCatalogUrlInMemory(
+  records: SiteMemoryRecord[],
+  input: { url: string; site?: ExtractedSiteProfile | null; title?: string }
+): { records: SiteMemoryRecord[]; favorited: boolean; normalizedUrl: string } {
+  const rawUrl = (input.url || '').trim();
+  const normalizedUrl = normalizeCatalogUrlKey(rawUrl);
+  const host = normalizeSiteHost(rawUrl || input.site?.mainUrl || '');
+  if (!normalizedUrl || !host) {
+    return { records, favorited: false, normalizedUrl: '' };
+  }
+
+  const idx = records.findIndex((r) => r.domain === host.domain);
+  const now = new Date().toISOString();
+
+  if (idx >= 0) {
+    const existing = records[idx];
+    const currentFavs = existing.favoriteCatalogUrls || [];
+    const exists = currentFavs.some((f) => normalizeCatalogUrlKey(f.url) === normalizedUrl);
+    const nextFavs = exists
+      ? currentFavs.filter((f) => normalizeCatalogUrlKey(f.url) !== normalizedUrl)
+      : [
+          {
+            url: rawUrl.slice(0, 600),
+            ...(input.title?.trim() ? { title: input.title.trim().slice(0, 140) } : {}),
+            addedAt: now,
+          },
+          ...currentFavs,
+        ].slice(0, 200);
+    const updated: SiteMemoryRecord = {
+      ...existing,
+      favoriteCatalogUrls: nextFavs.length > 0 ? nextFavs : undefined,
+    };
+    const next = records.slice();
+    next[idx] = updated;
+    return { records: next, favorited: !exists, normalizedUrl };
+  }
+
+  const skeleton = createSkeletonMemoryRecord(rawUrl, input.site);
+  if (!skeleton) return { records, favorited: false, normalizedUrl };
+  skeleton.favoriteCatalogUrls = [
+    {
+      url: rawUrl.slice(0, 600),
+      ...(input.title?.trim() ? { title: input.title.trim().slice(0, 140) } : {}),
+      addedAt: now,
+    },
+  ];
+  return { records: [skeleton, ...records], favorited: true, normalizedUrl };
+}
+
+export function removeFavoriteCatalogUrlInMemory(
+  records: SiteMemoryRecord[],
+  recordId: string,
+  rawUrl: string
+): SiteMemoryRecord[] {
+  const norm = normalizeCatalogUrlKey(rawUrl);
+  if (!norm) return records;
+  return records.map((rec) => {
+    if (rec.id !== recordId) return rec;
+    const nextFavs = (rec.favoriteCatalogUrls || []).filter(
+      (f) => normalizeCatalogUrlKey(f.url) !== norm
+    );
+    return {
+      ...rec,
+      favoriteCatalogUrls: nextFavs.length > 0 ? nextFavs : undefined,
+    };
+  });
+}
+
+export function upsertCatalogKeywordsInMemory(
+  records: SiteMemoryRecord[],
+  input: {
+    siteUrl: string;
+    sourceUrl: string;
+    site?: ExtractedSiteProfile | null;
+    keywords: SavedCatalogKeyword[];
+  }
+): SiteMemoryRecord[] {
+  if (!input.keywords.length) return records;
+  const host = normalizeSiteHost(input.sourceUrl || input.siteUrl);
+  if (!host) return records;
+  const normSource = normalizeCatalogUrlKey(input.sourceUrl);
+  const normalizedIncoming = input.keywords.map((k) => ({
+    ...k,
+    sourceUrl: normSource || normalizeCatalogUrlKey(k.sourceUrl),
+  }));
+
+  const idx = records.findIndex((r) => r.domain === host.domain);
+  if (idx >= 0) {
+    const existing = records[idx];
+    const merged = mergeCatalogKeywords(existing.catalogKeywords || [], normalizedIncoming, 400);
+    const updated: SiteMemoryRecord = {
+      ...existing,
+      catalogKeywords: merged,
+    };
+    const next = records.slice();
+    next[idx] = updated;
+    return next;
+  }
+
+  const skeleton = createSkeletonMemoryRecord(input.sourceUrl || input.siteUrl, input.site);
+  if (!skeleton) return records;
+  skeleton.catalogKeywords = mergeCatalogKeywords([], normalizedIncoming, 400);
+  return [skeleton, ...records];
+}
+
+export function removeCatalogKeywordsInMemory(
+  records: SiteMemoryRecord[],
+  input: {
+    recordId?: string;
+    siteUrl?: string;
+    sourceUrl?: string;
+    terms?: string[];
+    category?: CatalogKeywordCategory;
+    clearAll?: boolean;
+  }
+): SiteMemoryRecord[] {
+  const host = !input.recordId && (input.sourceUrl || input.siteUrl)
+    ? normalizeSiteHost(input.sourceUrl || input.siteUrl || '')
+    : null;
+  const normSource = input.sourceUrl ? normalizeCatalogUrlKey(input.sourceUrl) : '';
+  const termSet = input.terms?.length
+    ? new Set(input.terms.map((t) => t.trim().toLowerCase()).filter(Boolean))
+    : null;
+
+  return records.map((rec) => {
+    const matched = input.recordId
+      ? rec.id === input.recordId
+      : host
+        ? rec.domain === host.domain || rec.rootDomain === host.rootDomain
+        : false;
+    if (!matched || !rec.catalogKeywords?.length) return rec;
+
+    const nextKws = rec.catalogKeywords.filter((k) => {
+      if (normSource && normalizeCatalogUrlKey(k.sourceUrl) !== normSource) return true;
+      if (input.clearAll) return false;
+      if (input.category && k.category === input.category && !termSet) return false;
+      if (termSet && termSet.has(k.term.trim().toLowerCase())) {
+        if (!input.category || k.category === input.category) return false;
+      }
+      return true;
+    });
+
+    return {
+      ...rec,
+      catalogKeywords: nextKws.length > 0 ? nextKws : undefined,
+    };
+  });
 }

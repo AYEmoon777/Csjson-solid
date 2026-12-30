@@ -10,15 +10,33 @@ import {
   Play,
   RefreshCw,
   Search,
+  Shuffle,
+  SlidersHorizontal,
+  Sparkles,
   X,
 } from 'lucide-react';
 import { SmartPosterImage } from './SmartPosterImage';
+import { CatalogKeywordManager } from './CatalogKeywordManager';
 import {
   paginateCatalogItems,
   type CatalogBreadcrumb,
   type CatalogVideoItem,
   type MultiVideoCatalogMeta,
 } from '../lib/multiVideoCatalog';
+import type {
+  CatalogKeywordCategory,
+  CatalogKeywordLang,
+  SavedCatalogKeyword,
+} from '../types/cloudstream';
+import {
+  KEYWORD_CATEGORY_LABELS,
+  KEYWORD_CATEGORY_STYLES,
+  KEYWORD_LANG_LABELS,
+  countKeywordsByCategory,
+  countKeywordsByLang,
+  pickCatalogKeywordBatch,
+  type StreamingKeywordProgress,
+} from '../lib/catalogKeywords';
 
 export type CatalogViewMode = 'grid' | 'list';
 
@@ -315,6 +333,14 @@ interface StreamingVideoCatalogSectionProps {
   siteUrl?: string;
   useProxy?: boolean;
   resolvedPosters?: Record<string, string>;
+  keywords?: SavedCatalogKeyword[];
+  keywordProgress?: StreamingKeywordProgress | null;
+  onDeleteKeywords?: (opts: {
+    sourceUrl?: string;
+    terms?: string[];
+    category?: CatalogKeywordCategory;
+    clearAll?: boolean;
+  }) => void;
   onSelectVideo: (item: CatalogVideoItem) => void;
   onOpenFolder?: (item: CatalogVideoItem) => void;
   onNavigateBreadcrumb?: (crumb: CatalogBreadcrumb) => void;
@@ -322,12 +348,24 @@ interface StreamingVideoCatalogSectionProps {
   onUrlResolved?: (detailUrl: string, workingUrl: string) => void;
 }
 
+const KW_CATEGORY_ORDER: CatalogKeywordCategory[] = [
+  'code',
+  'person',
+  'movie',
+  'tv',
+  'anime',
+  'keyword',
+];
+
+const KW_LANG_ORDER: CatalogKeywordLang[] = ['zh', 'ja', 'en', 'mixed'];
+
 /**
  * Dedicated collapsible multi-video streaming catalog section placed directly
  * below the "解密与分片检验" button row in the extractor workbench.
  * - Collapsed / completely empty (`null`) by default when no multi-video list is detected.
  * - Auto-expands smoothly once streaming begins for a multi-video URL or >= 2 items arrive.
  * - Supports pagination, List / Cover-Grid dual view toggle, inline quick filter,
+ *   streaming smart keyword extraction + "换一批" matching + inline keyword management,
  *   ahead-of-scroll row preloading, and next-page cover pre-warming.
  */
 export function StreamingVideoCatalogSection({
@@ -337,6 +375,9 @@ export function StreamingVideoCatalogSection({
   siteUrl,
   useProxy,
   resolvedPosters,
+  keywords = [],
+  keywordProgress = null,
+  onDeleteKeywords,
   onSelectVideo,
   onOpenFolder,
   onNavigateBreadcrumb,
@@ -349,6 +390,10 @@ export function StreamingVideoCatalogSection({
   const [page, setPage] = useState<number>(1);
   const [collapsed, setCollapsed] = useState<boolean>(false);
   const [filterText, setFilterText] = useState<string>('');
+  const [kwCategory, setKwCategory] = useState<'all' | CatalogKeywordCategory>('all');
+  const [kwLang, setKwLang] = useState<'all' | CatalogKeywordLang>('all');
+  const [kwBatchIndex, setKwBatchIndex] = useState<number>(0);
+  const [showKwManager, setShowKwManager] = useState<boolean>(false);
 
   const shouldRender = Boolean(
     meta && (meta.isStreaming || items.length >= 2 || meta.error)
@@ -390,6 +435,38 @@ export function StreamingVideoCatalogSection({
   useEffect(() => {
     setPage(1);
   }, [filterText]);
+
+  const kwCatCounts = useMemo(() => countKeywordsByCategory(keywords), [keywords]);
+  const kwLangCounts = useMemo(() => countKeywordsByLang(keywords), [keywords]);
+
+  const kwBatch = useMemo(
+    () =>
+      pickCatalogKeywordBatch(keywords, {
+        category: kwCategory,
+        lang: kwLang,
+        count: 10,
+        batchIndex: kwBatchIndex,
+        seedKey: `${siteUrl || ''}:${kwCategory}:${kwLang}`,
+      }),
+    [keywords, kwCategory, kwLang, kwBatchIndex, siteUrl]
+  );
+
+  // Reset batch index if source URL changes
+  useEffect(() => {
+    setKwBatchIndex(0);
+    setKwCategory('all');
+    setKwLang('all');
+  }, [siteUrl]);
+
+  // Reset batch index when active category/lang no longer has items
+  useEffect(() => {
+    if (kwCategory !== 'all' && kwCatCounts[kwCategory] === 0) {
+      setKwCategory('all');
+    }
+    if (kwLang !== 'all' && kwLangCounts[kwLang] === 0) {
+      setKwLang('all');
+    }
+  }, [kwCategory, kwCatCounts, kwLang, kwLangCounts]);
 
   // Background pre-warm the next page's first 8 covers so pagination switches feel instant
   useEffect(() => {
@@ -618,6 +695,177 @@ export function StreamingVideoCatalogSection({
                     </button>
                   )}
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Smart Streaming Keyword Bar + 换一批 + Inline Manager */}
+          {(keywords.length > 0 || keywordProgress?.isExtracting) && (
+            <div
+              data-testid="catalog-keyword-bar"
+              className="rounded-lg border border-slate-200/80 bg-slate-50/60 px-2.5 py-2 space-y-1.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
+                  <span className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-700 mr-0.5">
+                    <Sparkles className="h-3 w-3 text-amber-500 shrink-0" />
+                    <span>智能关键词</span>
+                  </span>
+
+                  {keywordProgress?.isExtracting && (
+                    <span className="inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 font-mono text-[9.5px] text-blue-700 tabular-nums">
+                      <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />
+                      提取中 {keywordProgress.processed}/{keywordProgress.total}
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKwCategory('all');
+                      setKwBatchIndex(0);
+                    }}
+                    className={`rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors tabular-nums ${
+                      kwCategory === 'all'
+                        ? 'border-slate-800 bg-slate-800 text-white'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    全部 {kwCatCounts.all}
+                  </button>
+                  {KW_CATEGORY_ORDER.filter((c) => kwCatCounts[c] > 0).map((cat) => {
+                    const st = KEYWORD_CATEGORY_STYLES[cat];
+                    const active = kwCategory === cat;
+                    return (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => {
+                          setKwCategory(cat);
+                          setKwBatchIndex(0);
+                        }}
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors tabular-nums ${
+                          active ? st.active : st.chip
+                        }`}
+                      >
+                        {KEYWORD_CATEGORY_LABELS[cat]} {kwCatCounts[cat]}
+                      </button>
+                    );
+                  })}
+
+                  {KW_LANG_ORDER.filter((l) => kwLangCounts[l] > 0).length > 1 && (
+                    <div className="inline-flex items-center gap-0.5 ml-0.5 pl-1 border-l border-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setKwLang('all');
+                          setKwBatchIndex(0);
+                        }}
+                        className={`rounded px-1 py-0.5 text-[9.5px] font-medium transition-colors ${
+                          kwLang === 'all'
+                            ? 'bg-slate-700 text-white'
+                            : 'text-slate-500 hover:bg-slate-200/70'
+                        }`}
+                      >
+                        全
+                      </button>
+                      {KW_LANG_ORDER.filter((l) => kwLangCounts[l] > 0).map((l) => (
+                        <button
+                          key={l}
+                          type="button"
+                          onClick={() => {
+                            setKwLang(l);
+                            setKwBatchIndex(0);
+                          }}
+                          className={`rounded px-1 py-0.5 text-[9.5px] font-medium transition-colors ${
+                            kwLang === l
+                              ? 'bg-slate-700 text-white'
+                              : 'text-slate-500 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          {KEYWORD_LANG_LABELS[l]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {kwBatch.hasMore && (
+                    <button
+                      type="button"
+                      data-testid="catalog-kw-swap-btn"
+                      onClick={() => setKwBatchIndex((i) => i + 1)}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 hover:border-blue-300 hover:text-blue-700 transition-colors"
+                    >
+                      <Shuffle className="h-2.5 w-2.5 shrink-0" />
+                      <span>换一批</span>
+                    </button>
+                  )}
+                  {onDeleteKeywords && keywords.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="catalog-kw-manage-btn"
+                      aria-expanded={showKwManager}
+                      onClick={() => setShowKwManager((v) => !v)}
+                      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors tabular-nums ${
+                        showKwManager
+                          ? 'border-blue-500 bg-blue-50 text-blue-700'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      <SlidersHorizontal className="h-2.5 w-2.5 shrink-0" />
+                      <span>管理 ({keywords.length})</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!showKwManager && kwBatch.items.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  {kwBatch.items.map((kw) => {
+                    const st = KEYWORD_CATEGORY_STYLES[kw.category];
+                    const isActive =
+                      filterText.trim().toLowerCase() === kw.term.trim().toLowerCase();
+                    return (
+                      <button
+                        key={`${kw.category}:${kw.term}`}
+                        type="button"
+                        onClick={() => setFilterText(isActive ? '' : kw.term)}
+                        title={`${KEYWORD_CATEGORY_LABELS[kw.category]} · ${KEYWORD_LANG_LABELS[kw.lang]}${kw.count > 1 ? ` · 匹配 ${kw.count} 项` : ''}（点击筛选列表）`}
+                        className={`inline-flex max-w-full items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors ${
+                          isActive ? st.active : st.chip
+                        }`}
+                      >
+                        <span className="truncate max-w-[160px]">{kw.term}</span>
+                        {kw.count > 1 && (
+                          <span className="font-mono text-[9px] opacity-70">{kw.count}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                  {filterText && (
+                    <button
+                      type="button"
+                      onClick={() => setFilterText('')}
+                      className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-500 hover:text-slate-800"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                      清除筛选
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {showKwManager && onDeleteKeywords && (
+                <CatalogKeywordManager
+                  keywords={keywords}
+                  activeKeyword={filterText}
+                  compact
+                  onApplyKeyword={(term) => setFilterText(term)}
+                  onDeleteKeywords={onDeleteKeywords}
+                  onClose={() => setShowKwManager(false)}
+                />
               )}
             </div>
           )}

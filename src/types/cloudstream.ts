@@ -540,6 +540,25 @@ export interface SiteStreamLinkProfile {
   lastUpdatedAt: string;
 }
 
+export type CatalogKeywordCategory = 'code' | 'person' | 'movie' | 'tv' | 'anime' | 'keyword';
+export type CatalogKeywordLang = 'zh' | 'en' | 'ja' | 'mixed';
+
+export interface FavoriteCatalogUrlEntry {
+  url: string;
+  title?: string;
+  addedAt: string;
+}
+
+export interface SavedCatalogKeyword {
+  term: string;
+  category: CatalogKeywordCategory;
+  lang: CatalogKeywordLang;
+  /** Normalized URL (homepage / shared folder / listing page) this keyword is bound to */
+  sourceUrl: string;
+  count: number;
+  addedAt: string;
+}
+
 export interface SiteMemoryRecord {
   id: string;
   /** Exact lowercase hostname (e.g. "javgg.net" or "www.example.com") */
@@ -575,6 +594,10 @@ export interface SiteMemoryRecord {
   requiresReferer?: boolean;
   /** Learned playback direct-link type & fast replay strategy template for this site */
   streamLinkProfile?: SiteStreamLinkProfile;
+  /** Bookmarked homepage / multi-video catalog URLs saved via double-click favorite */
+  favoriteCatalogUrls?: FavoriteCatalogUrlEntry[];
+  /** Smartly extracted & classified keywords bound to catalog URLs */
+  catalogKeywords?: SavedCatalogKeyword[];
   /** Concise plain-language summary of the winning tool/method combination */
   solutionSummary: string;
   testedTitle?: string;

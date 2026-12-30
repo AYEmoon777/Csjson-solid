@@ -6,12 +6,18 @@ import {
   Pointer,
   RotateCcw,
   Search,
+  Sparkles,
+  Star,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import type { SiteMemoryRecord } from '../types/cloudstream';
+import type { CatalogKeywordCategory, SiteMemoryRecord } from '../types/cloudstream';
 import { searchSiteMemoryRecords } from '../lib/siteMemory';
+import {
+  KEYWORD_CATEGORY_LABELS,
+  countKeywordsByCategory,
+} from '../lib/catalogKeywords';
 import {
   formatTtlDuration,
   getStreamLinkStrategyLabel,
@@ -27,6 +33,7 @@ import {
   type SavedPlayerGesture,
 } from '../lib/nativeBrowser';
 import { GestureMemoryPanel } from './GestureMemoryPanel';
+import { CatalogKeywordManager } from './CatalogKeywordManager';
 import { SiteCheckBadges } from './SiteCheckBadges';
 
 interface SiteMemoryViewProps {
@@ -38,8 +45,16 @@ interface SiteMemoryViewProps {
   onExportBackup: () => void;
   onOpenRestore: () => void;
   onApplyToWorkspace: (record: SiteMemoryRecord) => void;
-  onRunAutoVerify: (record: SiteMemoryRecord) => void;
+  onRunAutoVerify: (record: SiteMemoryRecord, overrideDetailUrl?: string) => void;
   onDeleteRecord: (id: string) => void;
+  onRemoveFavoriteUrl?: (recordId: string, url: string) => void;
+  onRemoveCatalogKeywords?: (opts: {
+    recordId: string;
+    sourceUrl?: string;
+    terms?: string[];
+    category?: CatalogKeywordCategory;
+    clearAll?: boolean;
+  }) => void;
   onGoToExtractor: () => void;
   globalProxyEnabled?: boolean;
   unsyncedVerifiedCount?: number;
@@ -67,6 +82,8 @@ export function SiteMemoryView({
   onApplyToWorkspace,
   onRunAutoVerify,
   onDeleteRecord,
+  onRemoveFavoriteUrl,
+  onRemoveCatalogKeywords,
   onGoToExtractor,
   globalProxyEnabled = false,
   unsyncedVerifiedCount = 0,
@@ -79,6 +96,7 @@ export function SiteMemoryView({
   const [showGesturePanel, setShowGesturePanel] = useState(false);
   const [clearingDomain, setClearingDomain] = useState<string | null>(null);
   const [gestureFeedback, setGestureFeedback] = useState<string | null>(null);
+  const [expandedKwRecordIds, setExpandedKwRecordIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (!isNativeGestureControlAvailable()) return;
@@ -237,7 +255,7 @@ export function SiteMemoryView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜站名、域名、CMS 或解密方式..."
+              placeholder="搜站名、域名、CMS、收藏网址或关键词..."
               className="w-full h-9 rounded-lg border border-slate-300 bg-white pl-9 pr-9 text-xs sm:text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
             />
             {query && (
@@ -501,6 +519,93 @@ export function SiteMemoryView({
                         </span>
                       </div>
                     )}
+                    {rec.favoriteCatalogUrls && rec.favoriteCatalogUrls.length > 0 && (
+                      <div className="rounded-lg border border-amber-200/80 bg-amber-50/60 px-2.5 py-2 space-y-1.5">
+                        <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900">
+                          <Star className="w-3.5 h-3.5 fill-amber-400 text-amber-500 shrink-0" />
+                          <span>收藏目录网址 ({rec.favoriteCatalogUrls.length})</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {rec.favoriteCatalogUrls.map((fav) => (
+                            <div
+                              key={fav.url}
+                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-amber-300/80 bg-white px-2 py-0.5 text-[11px] text-amber-900"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => onRunAutoVerify(rec, fav.url)}
+                                title={`打开并解析：${fav.url}`}
+                                className="truncate max-w-[220px] hover:text-blue-700 transition-colors"
+                              >
+                                {fav.title || fav.url}
+                              </button>
+                              {onRemoveFavoriteUrl && (
+                                <button
+                                  type="button"
+                                  aria-label={`取消收藏 ${fav.title || fav.url}`}
+                                  onClick={() => onRemoveFavoriteUrl(rec.id, fav.url)}
+                                  className="shrink-0 rounded p-0.5 text-amber-600/70 hover:text-rose-600 hover:bg-rose-50 transition-colors"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {rec.catalogKeywords && rec.catalogKeywords.length > 0 && (() => {
+                      const isExpanded = expandedKwRecordIds.has(rec.id);
+                      const counts = countKeywordsByCategory(rec.catalogKeywords);
+                      const summary = (['code', 'person', 'movie', 'tv', 'anime'] as CatalogKeywordCategory[])
+                        .filter((c) => counts[c] > 0)
+                        .map((c) => `${KEYWORD_CATEGORY_LABELS[c]} ${counts[c]}`)
+                        .join(' · ');
+                      return (
+                        <div className="space-y-1.5">
+                          <button
+                            type="button"
+                            aria-expanded={isExpanded}
+                            onClick={() =>
+                              setExpandedKwRecordIds((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(rec.id)) next.delete(rec.id);
+                                else next.add(rec.id);
+                                return next;
+                              })
+                            }
+                            className={`inline-flex flex-wrap items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                              isExpanded
+                                ? 'border-blue-300 bg-blue-50 text-blue-800'
+                                : 'border-slate-200 bg-slate-50/90 text-slate-700 hover:bg-slate-100'
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                            <span>已存关键词 ({rec.catalogKeywords.length})</span>
+                            {summary && (
+                              <span className="text-[10.5px] text-slate-500 font-normal">
+                                {summary}
+                              </span>
+                            )}
+                          </button>
+                          {isExpanded && onRemoveCatalogKeywords && (
+                            <CatalogKeywordManager
+                              keywords={rec.catalogKeywords}
+                              onDeleteKeywords={(opts) =>
+                                onRemoveCatalogKeywords({ recordId: rec.id, ...opts })
+                              }
+                              onClose={() =>
+                                setExpandedKwRecordIds((prev) => {
+                                  const next = new Set(prev);
+                                  next.delete(rec.id);
+                                  return next;
+                                })
+                              }
+                            />
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0 pt-1 lg:pt-0">
