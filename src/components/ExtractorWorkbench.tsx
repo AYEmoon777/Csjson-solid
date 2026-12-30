@@ -67,6 +67,8 @@ import {
   extractHtmlLocally,
   extractUrlsSmart,
   fastDecryptEpisodeSmart,
+  fetchMultiVideoCatalogBrowserHtml,
+  fetchMultiVideoCatalogTextSmart,
   probeStreamLatencySmart,
   sniffSearchDirectoriesSmart,
   testSiteSearchSmart,
@@ -143,8 +145,16 @@ import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import { SiteCheckBadges } from './SiteCheckBadges';
 import { SliceLightboxModal } from './SliceLightboxModal';
 import { PannableCoverImage, SmartPosterImage } from './SmartPosterImage';
+import { StreamingVideoCatalogSection } from './StreamingVideoCatalogSection';
 import { VideoPreviewReel } from './VideoPreviewReel';
 import { VideoSliceStrip } from './VideoSliceStrip';
+import {
+  parsePikPakShareUrl,
+  streamMultiVideoCatalog,
+  type CatalogBreadcrumb,
+  type CatalogVideoItem,
+  type MultiVideoCatalogMeta,
+} from '../lib/multiVideoCatalog';
 import { getNativeHttpClient } from '../lib/hlsNativeBridge';
 import {
   generateVideoPreviewReel,
@@ -589,6 +599,21 @@ export function ExtractorWorkbench({
   const [gestureNotice, setGestureNotice] = useState<string | null>(null);
   const gestureNoticeTimerRef = useRef<number | null>(null);
 
+  // Collapsible streaming multi-video catalog state (empty & collapsed by default)
+  const [catalogItems, setCatalogItems] = useState<CatalogVideoItem[]>([]);
+  const [catalogMeta, setCatalogMeta] = useState<MultiVideoCatalogMeta | null>(null);
+  const [catalogSourceUrl, setCatalogSourceUrl] = useState<string>('');
+  const [selectedCatalogItemId, setSelectedCatalogItemId] = useState<string | null>(null);
+  const catalogAbortRef = useRef<AbortController | null>(null);
+  const lastAutoCatalogUrlRef = useRef<string>('');
+  const playbackDetailSectionRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      catalogAbortRef.current?.abort();
+    };
+  }, []);
+
   useEffect(() => {
     if (!isNativeGestureControlAvailable()) return;
     let active = true;
@@ -799,6 +824,180 @@ export function ExtractorWorkbench({
     setSilentSniffChallengeUrl(null);
     setSilentSniffSummary(null);
   }, [selectedSite?.id]);
+
+  function startStreamingMultiVideoCatalog(
+    targetUrl: string,
+    siteSnapshot?: ExtractedSiteProfile | null,
+    opts?: { force?: boolean }
+  ) {
+    const cleanUrl = (targetUrl || '').trim();
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) return;
+    if (!opts?.force && lastAutoCatalogUrlRef.current === cleanUrl && catalogItems.length >= 2) {
+      return;
+    }
+
+    catalogAbortRef.current?.abort();
+    const controller = new AbortController();
+    catalogAbortRef.current = controller;
+    lastAutoCatalogUrlRef.current = cleanUrl;
+    setCatalogSourceUrl(cleanUrl);
+    setSelectedCatalogItemId(null);
+
+    const activeSite = siteSnapshot ?? selectedSite;
+    const useProxy = activeSite ? isSiteProxyEnabled(activeSite) : true;
+    const isPikPakShare = Boolean(parsePikPakShareUrl(cleanUrl));
+    if (isPikPakShare) {
+      setCatalogItems([]);
+      setCatalogMeta({
+        title: 'PikPak 共享目录',
+        sourceKind: 'pikpak-api',
+        isStreaming: true,
+        hasMore: true,
+      });
+    } else {
+      setCatalogItems([]);
+      setCatalogMeta(null);
+    }
+
+    void streamMultiVideoCatalog(
+      cleanUrl,
+      (reqUrl, reqOpts) =>
+        fetchMultiVideoCatalogTextSmart(reqUrl, {
+          referer: reqOpts?.referer,
+          accept: reqOpts?.accept,
+          cookie: customCookie.trim() || undefined,
+          userAgent: customUserAgent.trim() || undefined,
+          useProxy,
+          timeoutMs: reqOpts?.timeoutMs,
+          signal: reqOpts?.signal,
+        }),
+      {
+        signal: controller.signal,
+        onBatch: (nextItems, nextMeta) => {
+          if (controller.signal.aborted) return;
+          setCatalogItems(nextItems);
+          setCatalogMeta(nextMeta);
+        },
+        onBrowserHtmlFallback: (fallbackUrl) =>
+          fetchMultiVideoCatalogBrowserHtml(fallbackUrl, {
+            cookie: customCookie.trim() || undefined,
+            referer: fallbackUrl,
+            useProxy,
+            timeoutMs: 12000,
+          }),
+      }
+    );
+  }
+
+  // Automatically recognize and stream multi-video folder/catalog links when switching sites
+  useEffect(() => {
+    if (!selectedSite) {
+      catalogAbortRef.current?.abort();
+      setCatalogItems([]);
+      setCatalogMeta(null);
+      setCatalogSourceUrl('');
+      setSelectedCatalogItemId(null);
+      lastAutoCatalogUrlRef.current = '';
+      return;
+    }
+    const candidateUrl = (selectedSite.homePageUrl || selectedSite.mainUrl || '').trim();
+    const isMultiCatalogSite =
+      Boolean(parsePikPakShareUrl(candidateUrl)) ||
+      selectedSite.searchConfig?.mode === 'page-catalog';
+    if (!isMultiCatalogSite) {
+      // Keep collapsed & empty by default on ordinary single-video sites
+      if (lastAutoCatalogUrlRef.current && !parsePikPakShareUrl(lastAutoCatalogUrlRef.current)) {
+        catalogAbortRef.current?.abort();
+        setCatalogItems([]);
+        setCatalogMeta(null);
+        setCatalogSourceUrl('');
+        setSelectedCatalogItemId(null);
+        lastAutoCatalogUrlRef.current = '';
+      }
+      return;
+    }
+    if (lastAutoCatalogUrlRef.current === candidateUrl) return;
+    startStreamingMultiVideoCatalog(candidateUrl, selectedSite, { force: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSite?.id, selectedSite?.homePageUrl, selectedSite?.mainUrl, selectedSite?.searchConfig?.mode]);
+
+  function handleSelectCatalogVideo(item: CatalogVideoItem) {
+    if (!selectedSite) return;
+    setSelectedCatalogItemId(item.id);
+    setSelectedVideoUrl(item.detailUrl);
+    setVerifyDetailUrl(item.detailUrl);
+    focusedVideoUrlRef.current = item.detailUrl;
+    setPlaybackVerifyError(null);
+    setAppliedPlaybackPatch(false);
+    setPreviewRoute(null);
+
+    if (item.streamUrl) {
+      const directHeaders = { referer: item.detailUrl };
+      const directRoute: VerifiedStreamRoute = {
+        serverLabel: item.source === 'pikpak-api' ? 'PikPak 直链' : '目录直链',
+        streamUrl: item.streamUrl,
+        streamType: item.streamType || 'mp4',
+        embedUrl: item.detailUrl,
+        playable: true,
+        playlistStatus: 200,
+        statusText: item.sizeLabel ? `已识别直链 · ${item.sizeLabel}` : '已识别直链',
+        decryptionChain: [item.source],
+        capturedHeaders: directHeaders,
+        ...(item.durationSeconds ? { durationSeconds: item.durationSeconds } : {}),
+        source: 'http-decrypt',
+      };
+      const directPv: PlaybackVerificationSummary = {
+        verifiedAt: new Date().toISOString(),
+        testedTitle: item.title,
+        testedDetailUrl: item.detailUrl,
+        status: 'playable',
+        playableCount: 1,
+        totalRoutesTested: 1,
+        bestStreamUrl: directRoute.streamUrl,
+        bestStreamType: directRoute.streamType,
+        bestHeaders: directHeaders,
+        decryptionMethods: [item.source],
+        routes: [directRoute],
+        summaryText: `已从目录加载「${item.title}」的直链播放源`,
+        testedMetadata: {
+          ...(item.posterUrl ? { posterUrl: item.posterUrl } : {}),
+          ...(item.posterFallbacks?.length ? { posterFallbacks: item.posterFallbacks } : {}),
+          ...(item.durationLabel ? { duration: item.durationLabel } : {}),
+        },
+      };
+      setSelectedRouteTabIdx(0);
+      if (item.posterUrl) {
+        setResolvedPosters((prev) => ({
+          ...prev,
+          [item.detailUrl]: item.posterUrl!,
+        }));
+      }
+      onUpdateSite(selectedSite.id, (prev) => ({
+        ...prev,
+        playbackVerification: directPv,
+      }));
+    } else {
+      void handleVerifyPlayback({
+        detailUrl: item.detailUrl,
+        query: item.title,
+        posterUrl: item.posterUrl,
+        focusOnClick: true,
+        skipCatalogRefresh: true,
+      });
+    }
+
+    window.setTimeout(() => {
+      playbackDetailSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 80);
+  }
+
+  function handleOpenCatalogFolder(item: CatalogVideoItem) {
+    startStreamingMultiVideoCatalog(item.detailUrl, selectedSite, { force: true });
+  }
+
+  function handleNavigateCatalogBreadcrumb(crumb: CatalogBreadcrumb) {
+    startStreamingMultiVideoCatalog(crumb.url, selectedSite, { force: true });
+  }
   const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
   const suggestedKeywordPick = useMemo(
     () =>
@@ -1834,6 +2033,7 @@ export function ExtractorWorkbench({
     skipAutoBrowserPrompt?: boolean;
     forceRefresh?: boolean;
     focusOnClick?: boolean;
+    skipCatalogRefresh?: boolean;
     enableBrowserSniffOverride?: boolean;
     siteOverride?: ExtractedSiteProfile;
     parentCatalogOverride?: import('../types/cloudstream').SeriesCatalog;
@@ -1846,6 +2046,15 @@ export function ExtractorWorkbench({
     const effectiveQuery = effectiveDetailUrl
       ? undefined
       : (opts?.query ?? searchTestQuery).trim() || undefined;
+    if (
+      effectiveDetailUrl &&
+      parsePikPakShareUrl(effectiveDetailUrl) &&
+      opts?.focusOnClick !== false &&
+      !opts?.skipCatalogRefresh
+    ) {
+      // Automatically populate the streaming multi-video catalog section for shared folder links
+      startStreamingMultiVideoCatalog(effectiveDetailUrl, siteSnapshot, { force: true });
+    }
     const taskKey = effectiveDetailUrl
       ? getTaskKey(siteId, effectiveDetailUrl)
       : getTaskKey(siteId, `__query__:${effectiveQuery || '__auto__'}`);
@@ -3536,6 +3745,41 @@ export function ExtractorWorkbench({
 
       if (data.sites && data.sites.length > 0) {
         onAddSites(data.sites);
+        if (validUrls.length === 1) {
+          const singleExtracted = data.sites[0];
+          const targetUrl = singleExtracted.homePageUrl || validUrls[0];
+          if (
+            parsePikPakShareUrl(targetUrl) ||
+            singleExtracted.searchConfig?.mode === 'page-catalog'
+          ) {
+            startStreamingMultiVideoCatalog(targetUrl, singleExtracted, { force: true });
+          } else if (singleExtracted.sampleItems.length >= 2) {
+            catalogAbortRef.current?.abort();
+            lastAutoCatalogUrlRef.current = targetUrl;
+            setCatalogSourceUrl(targetUrl);
+            setSelectedCatalogItemId(null);
+            setCatalogItems(
+              singleExtracted.sampleItems.map((it, idx) => ({
+                id: `home-${idx}-${it.title.slice(0, 14).replace(/\s+/g, '')}`,
+                title: it.title,
+                detailUrl: it.url,
+                ...(it.posterUrl ? { posterUrl: it.posterUrl } : {}),
+                ...(it.badge ? { badge: it.badge } : {}),
+                source: 'html-cards',
+              }))
+            );
+            setCatalogMeta({
+              title: singleExtracted.name || '网页视频封面',
+              totalCount: Math.max(
+                singleExtracted.matchedCardCount || 0,
+                singleExtracted.sampleItems.length
+              ),
+              sourceKind: 'html-cards',
+              isStreaming: false,
+              hasMore: false,
+            });
+          }
+        }
       } else if (combinedErrors.length === 0) {
         setFormError('未提取到任何站点数据，请检查目标网址是否可访问。');
       }
@@ -7144,6 +7388,33 @@ export function ExtractorWorkbench({
                       })()}
                     </div>
 
+                    {/* Collapsible Streaming Multi-Video Catalog (empty by default; auto-expands for PikPak folders & multi-video listings) */}
+                    <StreamingVideoCatalogSection
+                      items={catalogItems}
+                      meta={catalogMeta}
+                      selectedItemId={selectedCatalogItemId}
+                      siteUrl={catalogSourceUrl || selectedSite.mainUrl}
+                      useProxy={isSiteProxyEnabled(selectedSite)}
+                      resolvedPosters={resolvedPosters}
+                      onSelectVideo={handleSelectCatalogVideo}
+                      onOpenFolder={handleOpenCatalogFolder}
+                      onNavigateBreadcrumb={handleNavigateCatalogBreadcrumb}
+                      onRefresh={
+                        catalogSourceUrl
+                          ? () => startStreamingMultiVideoCatalog(catalogSourceUrl, selectedSite, { force: true })
+                          : undefined
+                      }
+                      onUrlResolved={(detailUrl, workingUrl) => {
+                        if (detailUrl && workingUrl && resolvedPosters[detailUrl] !== workingUrl) {
+                          setResolvedPosters((prev) =>
+                            prev[detailUrl] === workingUrl
+                              ? prev
+                              : { ...prev, [detailUrl]: workingUrl }
+                          );
+                        }
+                      }}
+                    />
+
                     {(() => {
                       const curDomain = extractRegistrableDomain(
                         selectedSite.playbackVerification?.testedDetailUrl || selectedSite.mainUrl
@@ -7342,7 +7613,11 @@ export function ExtractorWorkbench({
                       const isLongDescription = description.length > 140;
 
                       return (
-                        <div className="rounded-lg border-y sm:border border-slate-200 bg-white px-1.5 py-2.5 sm:p-3 space-y-2.5 text-xs min-w-0 overflow-hidden">
+                        <div
+                          ref={playbackDetailSectionRef}
+                          id="playback-detail-section"
+                          className="rounded-lg border-y sm:border border-slate-200 bg-white px-1.5 py-2.5 sm:p-3 space-y-2.5 text-xs min-w-0 overflow-hidden"
+                        >
                           {/* Video Detail Card: adaptive wide poster + full-width readable title & metadata (never squished on mobile) */}
                           <div className="space-y-3">
                             <div className="flex flex-row items-start gap-3">

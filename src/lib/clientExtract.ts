@@ -1815,3 +1815,147 @@ export async function fastDecryptEpisodeSmart(
   };
 }
 
+/**
+ * Fetches text or JSON for multi-video catalog streaming across Android APK
+ * (native SOCKS5 proxy -> CapacitorHttp) and Web (/api/fetch-html).
+ */
+export async function fetchMultiVideoCatalogTextSmart(
+  targetUrl: string,
+  options?: {
+    referer?: string;
+    accept?: string;
+    cookie?: string;
+    userAgent?: string;
+    useProxy?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
+): Promise<{ finalUrl: string; status: number; body: string } | null> {
+  const timeoutMs = Math.max(2500, Math.min(20000, options?.timeoutMs ?? 10000));
+  const useProxy = options?.useProxy !== false;
+  const hostSession = getEphemeralHostSession(targetUrl);
+  const cookie = dedupeCookieHeader(options?.cookie, hostSession?.cookies) || undefined;
+  const ua = options?.userAgent?.trim() || hostSession?.userAgent || MOBILE_UA;
+  const referer = options?.referer?.trim() || targetUrl;
+  const reqHeaders: Record<string, string> = {
+    'User-Agent': ua,
+    Accept: options?.accept || 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+    Referer: referer,
+    ...(cookie ? { Cookie: cookie } : {}),
+  };
+
+  if (options?.signal?.aborted) return null;
+
+  try {
+    const cap = getCapacitorBridge();
+    const nativeHttp = cap?.Plugins?.CapacitorHttp;
+    const routeViaNativeSocks =
+      shouldUseProxyForRequest(useProxy) && isNativeProxyHttpAvailable();
+
+    if (isNativeAndroidApp() && (routeViaNativeSocks || nativeHttp)) {
+      if (routeViaNativeSocks) {
+        const proxied = await nativeProxyHttpRequest({
+          url: targetUrl,
+          method: 'GET',
+          headers: reqHeaders,
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
+          responseType: 'text',
+          useProxy: true,
+        });
+        if (options?.signal?.aborted) return null;
+        if (proxied && proxied.status >= 200 && proxied.status < 400 && proxied.data) {
+          return {
+            finalUrl: proxied.url || targetUrl,
+            status: proxied.status,
+            body: proxied.data,
+          };
+        }
+      }
+      if (nativeHttp) {
+        const res = await nativeHttp.get({
+          url: targetUrl,
+          headers: reqHeaders,
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
+          responseType: 'text',
+        });
+        if (options?.signal?.aborted) return null;
+        if (res.status >= 200 && res.status < 400 && res.data !== undefined && res.data !== null) {
+          const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+          return {
+            finalUrl: res.url || targetUrl,
+            status: res.status,
+            body,
+          };
+        }
+      }
+      return null;
+    }
+
+    const resp = await fetchWithTimeout(
+      apiUrl('/api/fetch-html'),
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: targetUrl,
+          profile: 'desktop',
+          customCookie: cookie,
+          customReferer: referer,
+          customUserAgent: ua,
+        }),
+      },
+      timeoutMs,
+      '目录请求超时',
+      useProxy
+    );
+    if (options?.signal?.aborted || !resp.ok) return null;
+    const j = (await resp.json()) as { finalUrl?: string; html?: string };
+    if (!j.html) return null;
+    return {
+      finalUrl: j.finalUrl || targetUrl,
+      status: resp.status,
+      body: j.html,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rendered-DOM fallback for JS-heavy SPA directory pages & WAF-gated video homepages
+ * on Android APK via the hidden WebView `fetchNativePageHtml` bridge.
+ */
+export async function fetchMultiVideoCatalogBrowserHtml(
+  targetUrl: string,
+  options?: {
+    cookie?: string;
+    referer?: string;
+    useProxy?: boolean;
+    timeoutMs?: number;
+  }
+): Promise<{ html: string; finalUrl?: string } | null> {
+  if (!isNativePageHtmlAvailable()) return null;
+  try {
+    const res = await fetchNativePageHtml({
+      url: targetUrl,
+      ua: 'mobile',
+      cookie: options?.cookie,
+      referer: options?.referer,
+      useProxy: options?.useProxy !== false,
+      timeoutMs: options?.timeoutMs ?? 12000,
+    });
+    if (res?.ok && res.html?.trim()) {
+      return {
+        html: res.html,
+        finalUrl: res.url || targetUrl,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+
