@@ -12,6 +12,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -70,6 +71,7 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -5553,10 +5555,23 @@ public class FloatingPipService extends Service {
 
                     String trace = "hits=" + proxyHitCount.get()
                             + (lastProxyTrace != null && !lastProxyTrace.isEmpty() ? "," + lastProxyTrace : "");
+                    int httpStatus = extractHttpStatusCode(error);
                     String codeName = error != null ? error.getErrorCodeName() : "UNKNOWN";
-                    String friendlyCode = "ERROR_CODE_BEHIND_LIVE_WINDOW".equals(codeName)
-                            ? "动态直播短窗口流（疑似广告或已失效）"
-                            : codeName;
+                    boolean isExpiredHttp = (httpStatus == 401 || httpStatus == 403 || httpStatus == 404 || httpStatus == 410);
+                    String friendlyCode;
+                    if (httpStatus == 410) {
+                        friendlyCode = "直链已失效或已过期 (HTTP 410)，请返回重新解析或切换线路";
+                    } else if (httpStatus == 403) {
+                        friendlyCode = "直链鉴权已过期或被拒绝 (HTTP 403)，请重新解析或切换线路";
+                    } else if (httpStatus == 404) {
+                        friendlyCode = "视频资源不存在 (HTTP 404)，请切换其他线路";
+                    } else if (httpStatus == 401) {
+                        friendlyCode = "直链需要重新认证 (HTTP 401)，请重新解析";
+                    } else if ("ERROR_CODE_BEHIND_LIVE_WINDOW".equals(codeName)) {
+                        friendlyCode = "动态直播短窗口流（疑似广告或已失效）";
+                    } else {
+                        friendlyCode = codeName;
+                    }
                     final String detail = (lastProxyError != null && !lastProxyError.isEmpty())
                             ? lastProxyError + " (" + trace + ")"
                             : friendlyCode + " (" + trace + ")";
@@ -5564,14 +5579,22 @@ public class FloatingPipService extends Service {
                     sReady = false;
                     sPlaying = false;
                     sBuffering = false;
-                    CrashLogManager.recordThrowable(
-                            FloatingPipService.this,
-                            "native_crash",
-                            "error",
-                            "ExoPlayer: " + codeName,
-                            error,
-                            Thread.currentThread().getName()
-                    );
+                    if (isExpiredHttp || "ERROR_CODE_BEHIND_LIVE_WINDOW".equals(codeName)) {
+                        // Record expired/gone stream links as breadcrumbs instead of polluting [原生闪退]
+                        CrashLogManager.recordLifecycleBreadcrumb(
+                                FloatingPipService.this,
+                                "stream_http_" + (httpStatus > 0 ? httpStatus : codeName) + " " + detail
+                        );
+                    } else {
+                        CrashLogManager.recordThrowable(
+                                FloatingPipService.this,
+                                "native_crash",
+                                "error",
+                                "ExoPlayer: " + codeName,
+                                error,
+                                Thread.currentThread().getName()
+                        );
+                    }
                     mainHandler.post(new Runnable() {
                         @Override
                         public void run() {
@@ -5591,7 +5614,7 @@ public class FloatingPipService extends Service {
                     .setConnectTimeoutMs(12000)
                     .setReadTimeoutMs(45000);
 
-            DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(4);
+            DefaultLoadErrorHandlingPolicy loadErrorPolicy = createLoadErrorPolicy(4);
 
             MediaSource mediaSource;
             if (isHls) {
@@ -6015,7 +6038,7 @@ public class FloatingPipService extends Service {
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(12000)
                     .setReadTimeoutMs(25000);
-            DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(1);
+            DefaultLoadErrorHandlingPolicy loadErrorPolicy = createLoadErrorPolicy(1);
 
             MediaSource mediaSource;
             if (lastPlayIsHls) {
@@ -6523,6 +6546,47 @@ public class FloatingPipService extends Service {
         } catch (Exception ignored) {
         }
         stopSelf();
+    }
+
+    private static int extractHttpStatusCode(Throwable error) {
+        Throwable cur = error;
+        for (int depth = 0; depth < 8 && cur != null; depth++) {
+            if (cur instanceof HttpDataSource.InvalidResponseCodeException) {
+                return ((HttpDataSource.InvalidResponseCodeException) cur).responseCode;
+            }
+            cur = cur.getCause();
+        }
+        return 0;
+    }
+
+    private static DefaultLoadErrorHandlingPolicy createLoadErrorPolicy(int maxRetries) {
+        return new DefaultLoadErrorHandlingPolicy(maxRetries) {
+            @Override
+            public long getRetryDelayMsFor(LoadErrorInfo loadErrorInfo) {
+                if (loadErrorInfo != null) {
+                    int code = extractHttpStatusCode(loadErrorInfo.exception);
+                    if (code == 401 || code == 403 || code == 404 || code == 410) {
+                        return C.TIME_UNSET;
+                    }
+                }
+                return super.getRetryDelayMsFor(loadErrorInfo);
+            }
+        };
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        if (rootView == null || wmParams == null || isDismissing) return;
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (rootView == null || wmParams == null || isDismissing) return;
+                if (!isDockedMode) {
+                    clampAndUpdatePosition(wmParams.x, wmParams.y);
+                }
+            }
+        });
     }
 
     @Override

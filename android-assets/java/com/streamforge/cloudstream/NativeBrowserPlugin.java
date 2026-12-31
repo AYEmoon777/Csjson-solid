@@ -28,6 +28,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.SslErrorHandler;
 import android.webkit.ValueCallback;
@@ -5078,6 +5079,21 @@ public class NativeBrowserPlugin extends Plugin {
                     if (hasImmersive) {
                         Window window = activity.getWindow();
                         if (window != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                try {
+                                    WindowManager.LayoutParams lp = window.getAttributes();
+                                    if (lp != null) {
+                                        int targetCutout = immersive
+                                                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                                                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                                        if (lp.layoutInDisplayCutoutMode != targetCutout) {
+                                            lp.layoutInDisplayCutoutMode = targetCutout;
+                                            window.setAttributes(lp);
+                                        }
+                                    }
+                                } catch (Throwable ignored) {
+                                }
+                            }
                             View decorView = window.getDecorView();
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                                 WindowInsetsController controller = window.getInsetsController();
@@ -5104,6 +5120,9 @@ public class NativeBrowserPlugin extends Plugin {
                                 } else {
                                     decorView.setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
                                 }
+                            }
+                            if (decorView != null) {
+                                decorView.requestApplyInsets();
                             }
                         }
                     }

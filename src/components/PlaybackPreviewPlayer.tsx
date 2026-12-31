@@ -833,12 +833,12 @@ export const PlaybackPreviewPlayer = forwardRef<
       width: Math.round(visW),
       height: Math.round(visH),
       fullHeight: Math.round(fullH),
-      offsetY: Math.round(r.top - visTop),
+      offsetY: isFullscreen ? 0 : Math.round(r.top - visTop),
       radiusDp: 0,
       visible: visState.visible,
       alpha: visState.visible ? visState.alpha : 0,
     };
-  }, [isFloating]);
+  }, [isFloating, isFullscreen]);
 
   // Coalesce native ExoPlayer bounds IPC to at most 1 call per animation frame (zero bridge flooding)
   const flushNativeBoundsMath = useCallback(
@@ -1266,8 +1266,19 @@ export const PlaybackPreviewPlayer = forwardRef<
 
     // Strict letterbox fit inside fullscreen stage so neither Web <video> nor native ExoPlayer ever stretches
     const stage = fullscreenStageRef.current;
-    const stageW = stage && stage.clientWidth > 0 ? stage.clientWidth : window.innerWidth;
-    const stageH = stage && stage.clientHeight > 0 ? stage.clientHeight : window.innerHeight;
+    const stageRect = stage ? stage.getBoundingClientRect() : null;
+    const stageW =
+      stageRect && stageRect.width > 4
+        ? stageRect.width
+        : stage && stage.clientWidth > 4
+          ? stage.clientWidth
+          : window.innerWidth;
+    const stageH =
+      stageRect && stageRect.height > 4
+        ? stageRect.height
+        : stage && stage.clientHeight > 4
+          ? stage.clientHeight
+          : window.innerHeight;
     if (!Number.isFinite(stageW) || !Number.isFinite(stageH) || stageW <= 0 || stageH <= 0) {
       wrap.style.width = '';
       wrap.style.height = '';
@@ -1279,6 +1290,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     if (fitH > stageH) {
       fitH = stageH;
       fitW = stageH * ar;
+    }
+    if (!isDraggingRef.current) {
+      wrap.style.transform = '';
+      wrap.style.transition = '';
     }
     wrap.style.width = `${Math.floor(fitW)}px`;
     wrap.style.height = `${Math.floor(fitH)}px`;
@@ -3071,6 +3086,9 @@ export const PlaybackPreviewPlayer = forwardRef<
     (mode: 'auto' | 'landscape' | 'portrait', options?: { immersive?: boolean }) => {
       const nativeMode = mode === 'landscape' ? 'sensor_landscape' : mode;
       void setNativeScreenOrientation(nativeMode, options?.immersive);
+      // On native Android single-engine mode, let Activity.setRequestedOrientation be the sole owner;
+      // calling WebView screen.orientation.lock() simultaneously can race cutout insets and shrink viewport.
+      if (useSingleNativeEngine) return;
       try {
         const ori = (typeof screen !== 'undefined' ? screen.orientation : undefined) as
           | (ScreenOrientation & {
@@ -3088,7 +3106,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         // Orientation lock is optional and restricted on some desktop browsers/WebViews
       }
     },
-    []
+    [useSingleNativeEngine]
   );
 
   // Always release landscape lock & immersive bars if the player unmounts while in landscape fullscreen
@@ -3364,26 +3382,63 @@ export const PlaybackPreviewPlayer = forwardRef<
     }
     applyAspectRatio();
     if (!isFullscreen) return;
-    const onRefit = () => {
-      window.requestAnimationFrame(() => {
-        applyAspectRatio();
-        if (useSingleNativeEngine) {
+    const settleTimers: number[] = [];
+    const clearStaleDragAndRefit = (forceNative = false) => {
+      if (isDraggingRef.current) {
+        detachWindowDragRef.current?.();
+        isDraggingRef.current = false;
+      }
+      fsExitDragRef.current = null;
+      ytDragRef.current = null;
+      const card = cardRef.current;
+      if (card) {
+        card.style.left = '';
+        card.style.top = '';
+        card.style.width = '';
+        card.style.height = '';
+        card.style.transform = '';
+        card.style.transformOrigin = '';
+      }
+      const wrap = videoWrapRef.current;
+      if (wrap) {
+        wrap.style.transform = '';
+        wrap.style.transition = '';
+      }
+      applyAspectRatio();
+      if (useSingleNativeEngine) {
+        if (forceNative) {
+          pushDockedBoundsNow(true);
+        } else {
           scheduleDockedBoundsSync();
         }
-      });
+      }
+    };
+    const onRefit = () => {
+      window.requestAnimationFrame(() => clearStaleDragAndRefit(false));
+    };
+    const onOrientationChange = () => {
+      window.requestAnimationFrame(() => clearStaleDragAndRefit(true));
+      for (const delay of [120, 300, 520]) {
+        const tid = window.setTimeout(() => clearStaleDragAndRefit(true), delay);
+        settleTimers.push(tid);
+      }
     };
     window.addEventListener('resize', onRefit, { passive: true });
-    window.addEventListener('orientationchange', onRefit, { passive: true });
+    window.addEventListener('orientationchange', onOrientationChange, { passive: true });
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    vv?.addEventListener('resize', onRefit, { passive: true });
     const stage = fullscreenStageRef.current;
     const ro = typeof ResizeObserver !== 'undefined' && stage ? new ResizeObserver(onRefit) : null;
     if (ro && stage) ro.observe(stage);
     onRefit();
     return () => {
       window.removeEventListener('resize', onRefit);
-      window.removeEventListener('orientationchange', onRefit);
+      window.removeEventListener('orientationchange', onOrientationChange);
+      vv?.removeEventListener('resize', onRefit);
       ro?.disconnect();
+      for (const tid of settleTimers) window.clearTimeout(tid);
     };
-  }, [isFullscreen, videoDims.w, videoDims.h, applyAspectRatio, useSingleNativeEngine, scheduleDockedBoundsSync]);
+  }, [isFullscreen, videoDims.w, videoDims.h, applyAspectRatio, useSingleNativeEngine, scheduleDockedBoundsSync, pushDockedBoundsNow]);
 
   // Sync native browser Fullscreen API exit (Escape / system back gesture)
   useEffect(() => {
@@ -4762,18 +4817,58 @@ export const PlaybackPreviewPlayer = forwardRef<
   }
 
   function handleCycleOrientationMode() {
-    const next: 'auto' | 'landscape' | 'portrait' =
-      orientationMode === 'auto'
+    // In portrait fullscreen, first tap locks portrait instead of jumping straight into sensor-landscape!
+    const inPortraitFs = isFullscreen && fullscreenKindRef.current === 'portrait_fs';
+    const next: 'auto' | 'landscape' | 'portrait' = inPortraitFs
+      ? orientationMode === 'auto'
+        ? 'portrait'
+        : orientationMode === 'portrait'
+          ? 'landscape'
+          : 'auto'
+      : orientationMode === 'auto'
         ? 'landscape'
         : orientationMode === 'landscape'
           ? 'portrait'
           : 'auto';
+
+    // Clear any in-flight drag/transform before switching orientation so touches never stall
+    detachWindowDragRef.current?.();
+    isDraggingRef.current = false;
+    fsExitDragRef.current = null;
+    ytDragRef.current = null;
+    if (cardRef.current) {
+      cardRef.current.style.left = '';
+      cardRef.current.style.top = '';
+      cardRef.current.style.width = '';
+      cardRef.current.style.height = '';
+      cardRef.current.style.transform = '';
+      cardRef.current.style.transformOrigin = '';
+    }
+    if (videoWrapRef.current) {
+      videoWrapRef.current.style.transform = '';
+      videoWrapRef.current.style.transition = '';
+    }
+
+    if (isFullscreen && next !== 'auto') {
+      const nextKind: 'landscape_fs' | 'portrait_fs' =
+        next === 'landscape' ? 'landscape_fs' : 'portrait_fs';
+      fullscreenKindRef.current = nextKind;
+      onViewModeChangeRef.current?.(nextKind);
+    }
+
     setOrientationMode(next);
     applyOrientationPreference(next, { immersive: isFullscreen && next === 'landscape' });
-    window.setTimeout(() => {
+
+    const refitNow = () => {
       applyAspectRatio();
-      if (useSingleNativeEngine) scheduleDockedBoundsSync();
-    }, 180);
+      if (useSingleNativeEngine) {
+        pushDockedBoundsNow(true);
+      }
+    };
+    window.requestAnimationFrame(refitNow);
+    for (const delay of [80, 180, 340, 560]) {
+      window.setTimeout(refitNow, delay);
+    }
   }
 
   const enterPureFullscreen = useCallback(
@@ -5746,6 +5841,10 @@ export const PlaybackPreviewPlayer = forwardRef<
     if (e.button !== 0 || pinchStateRef.current) return;
     const target = e.target as HTMLElement;
     if (target.closest('button, input, [data-no-yt-drag="true"]')) return;
+    // Self-heal stale drag state if a prior gesture was interrupted by rotation/system dialog
+    if (isDraggingRef.current && !fsExitDragRef.current && !ytDragRef.current && !dragStateRef.current) {
+      isDraggingRef.current = false;
+    }
 
     stopMotionLoops();
     const pointerId = e.pointerId;
@@ -7814,7 +7913,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                               handleCycleOrientationMode();
                             }}
                             aria-label="切换屏幕方向锁定"
-                            title="切换方向：自动 / 横屏 / 竖屏"
+                            title={
+                              fullscreenKindRef.current === 'portrait_fs'
+                                ? '切换方向：自动 / 锁竖屏 / 横屏'
+                                : '切换方向：自动 / 横屏 / 锁竖屏'
+                            }
                             className="ml-0.5 h-7 px-2 inline-flex items-center gap-1 rounded-full bg-white/15 text-white text-[10px] font-medium hover:bg-white/25 active:scale-95 transition-all shrink-0"
                           >
                             {orientationMode === 'auto' ? (
@@ -7826,8 +7929,8 @@ export const PlaybackPreviewPlayer = forwardRef<
                               {orientationMode === 'auto'
                                 ? '自动'
                                 : orientationMode === 'landscape'
-                                  ? '横屏'
-                                  : '竖屏'}
+                                  ? '锁横屏'
+                                  : '锁竖屏'}
                             </span>
                           </button>
                         )}
