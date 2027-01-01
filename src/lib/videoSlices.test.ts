@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   clampSliceBatchCount,
+  describeVideoMediaError,
   formatBlobSize,
   formatSliceTime,
   parseSliceTimeInput,
@@ -84,3 +85,35 @@ test('pickSliceTimes supports intro_highlight, random_full, and climax_even pres
     assert.ok(climax[i] > climax[i - 1], 'climax_even should distribute monotonically across slots');
   }
 });
+
+test('describeVideoMediaError maps non-direct links, timeouts, and MediaError codes clearly', () => {
+  assert.match(
+    describeVideoMediaError(undefined, { prefix: '切片初始化失败', isNonDirect: true }),
+    /磁力|网盘|直链/
+  );
+  assert.match(
+    describeVideoMediaError(undefined, { prefix: '切片初始化失败', timedOut: true }),
+    /超时/
+  );
+  assert.match(
+    describeVideoMediaError(1, { prefix: '切片初始化失败' }),
+    /中止/
+  );
+  assert.match(
+    describeVideoMediaError(2, { prefix: '切片初始化失败' }),
+    /网络/
+  );
+  assert.match(
+    describeVideoMediaError(3, { prefix: '切片初始化失败' }),
+    /解码/
+  );
+  assert.match(
+    describeVideoMediaError(4, { prefix: '切片初始化失败' }),
+    /不受支持|非视频页面/
+  );
+  assert.match(
+    describeVideoMediaError(undefined, { prefix: '切片初始化失败', rawMessage: 'boom' }),
+    /boom/
+  );
+});
+

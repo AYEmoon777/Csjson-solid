@@ -4,6 +4,7 @@ import {
   extractJsonPlayerUrls,
   extractPlayerAaaaUrl,
   isLikelyAdOrPreviewStreamUrl,
+  isNonDirectStreamUrl,
   rankAndFilterExtractedStreams,
   resolveBestBrowserStreamHeaders,
 } from './autoDecrypt.ts';
@@ -22,6 +23,19 @@ export interface FastEpisodeExtractResult {
 
 const STREAM_EXT_RE =
   /(?:\.m3u8|\.mp4|\.mpd|\/hls\d*\/|\/v\/eyJ|(?:playlist|master|index|chunklist)[^/?#]*\.txt)(?:[/?#]|$)/i;
+
+function hasValidDirectStreamPathname(absUrl: string): boolean {
+  if (!absUrl || isNonDirectStreamUrl(absUrl)) return false;
+  try {
+    const u = new URL(absUrl);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const p = u.pathname;
+    if (/\/magnet:/i.test(p)) return false;
+    return STREAM_EXT_RE.test(p);
+  } catch {
+    return false;
+  }
+}
 
 const EMBED_SKIP_RE =
   /(?:google|doubleclick|facebook|twitter|disqus|analytics|recaptcha|challenges\.cloudflare|t\.me\/|telegram\.|discord\.|exoclick|tsyndicate|juicyads|trafficjunky|popads|adsterra|hilltopads|magsrv|realsrv)/i;
@@ -46,7 +60,11 @@ function scanQueryParamsForStreams(rawUrl: string, baseUrl: string): string[] {
       if (!val) continue;
       let cur = val;
       for (let pass = 0; pass < 2; pass++) {
-        if (/^https?:\/\//i.test(cur) && STREAM_EXT_RE.test(cur) && !isLikelyAdOrPreviewStreamUrl(cur)) {
+        if (
+          /^https?:\/\//i.test(cur) &&
+          hasValidDirectStreamPathname(cur) &&
+          !isLikelyAdOrPreviewStreamUrl(cur)
+        ) {
           found.push(cur);
           break;
         }
@@ -114,8 +132,8 @@ export function extractFastEpisodeStreamFromHtml(
 
   const pushStream = (raw: string, method?: string) => {
     const abs = safeResolveUrl(raw, pageUrl);
-    if (!abs || isLikelyAdOrPreviewStreamUrl(abs)) return;
-    if (!STREAM_EXT_RE.test(abs)) return;
+    if (!abs || isNonDirectStreamUrl(abs) || isLikelyAdOrPreviewStreamUrl(abs)) return;
+    if (!hasValidDirectStreamPathname(abs)) return;
     streamSet.add(abs);
     if (method) methods.add(method);
   };
@@ -195,7 +213,7 @@ export function extractFastEpisodeStreamFromHtml(
     }
   }
   const mp4Matches = html.match(
-    /https?:\\?\/\\?\/[^"'\s<>]+?\.mp4(?:\?[^"'\s<>]*)?/gi
+    /https?:\\?\/\\?\/[^"'\s<>?#]+?\.mp4(?:\?[^"'\s<>]*)?/gi
   );
   if (mp4Matches) {
     for (const raw of mp4Matches.slice(0, 10)) {

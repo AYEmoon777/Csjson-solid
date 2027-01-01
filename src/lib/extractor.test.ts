@@ -368,6 +368,7 @@ test('expanded UI, auth, copyright, legal, and non-video path blacklists reject 
   const noiseSamples = [
     'Login to your account',
     'Register',
+    'Register a new account',
     'Registration',
     'password',
     'Reset your password',
@@ -414,6 +415,8 @@ test('expanded UI, auth, copyright, legal, and non-video path blacklists reject 
   assert.equal(isNonVideoCardUrl('https://example.com/register/new'), true);
   assert.equal(isNonVideoCardUrl('https://example.com/password/reset'), true);
   assert.equal(isNonVideoCardUrl('https://example.com/2257'), true);
+  assert.equal(isNonVideoCardUrl('/#'), true);
+  assert.equal(isNonVideoCardUrl('https://njavtv.com/#'), true);
   assert.equal(isNonVideoCardUrl('https://example.com/dm43/en/club-176'), false);
   assert.equal(isNonVideoCardUrl('https://example.com/voddetail/12345.html'), false);
 });

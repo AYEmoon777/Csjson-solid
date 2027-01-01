@@ -7,6 +7,7 @@ import {
   isNativeLocalProxyAvailable,
   registerLocalStreamProxy,
 } from './nativeBrowser';
+import { isNonDirectStreamUrl } from './autoDecrypt';
 import { inferPlaybackStreamType } from './streamLinkProfile';
 import type { CapturedStreamHeaders } from '../types/cloudstream';
 
@@ -258,6 +259,38 @@ export function revokeSliceItems(items: VideoSliceItem[] | undefined): void {
   }
 }
 
+export function describeVideoMediaError(
+  errorCode: number | undefined,
+  options?: {
+    prefix?: string;
+    timedOut?: boolean;
+    isNonDirect?: boolean;
+    rawMessage?: string;
+  }
+): string {
+  const prefix = options?.prefix || '切片初始化失败';
+  if (options?.isNonDirect) {
+    return '该链接是磁力或网盘分享页，并非真实视频直链，请切换线路或点击「真机抓流强制重测」';
+  }
+  if (options?.timedOut) {
+    return `${prefix}：视频元数据加载超时（源站响应慢或代理受阻）`;
+  }
+  if (errorCode === 4) {
+    return `${prefix}：当前线路格式不受支持或返回非视频页面（可能已失效/需鉴权）`;
+  }
+  if (errorCode === 3) {
+    return `${prefix}：视频编码（如 HEVC/AC3）暂无法由网页解码器提取画面帧`;
+  }
+  if (errorCode === 2) {
+    return `${prefix}：网络或代理连接中断，源站拒绝访问`;
+  }
+  if (errorCode === 1) {
+    return `${prefix}：视频加载被中止，请重试`;
+  }
+  const detail = options?.rawMessage?.trim();
+  return detail ? `${prefix}：${detail}` : `${prefix}：视频元数据加载失败`;
+}
+
 function waitForEvent(
   target: HTMLVideoElement,
   eventName: string,
@@ -279,6 +312,39 @@ function waitForEvent(
     const onError = () => finish(false);
     const onAbort = () => finish(false);
     const timer = window.setTimeout(() => finish(false), timeoutMs);
+    target.addEventListener(eventName, onEvent, { once: true });
+    target.addEventListener('error', onError, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitForEventWithDetail(
+  target: HTMLVideoElement,
+  eventName: string,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<{ ok: boolean; timedOut: boolean; errorCode?: number; errorMessage?: string }> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (res: { ok: boolean; timedOut: boolean; errorCode?: number; errorMessage?: string }) => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      target.removeEventListener(eventName, onEvent);
+      target.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(res);
+    };
+    const onEvent = () => finish({ ok: true, timedOut: false });
+    const onError = () =>
+      finish({
+        ok: false,
+        timedOut: false,
+        errorCode: target.error?.code,
+        errorMessage: target.error?.message || undefined,
+      });
+    const onAbort = () => finish({ ok: false, timedOut: false });
+    const timer = window.setTimeout(() => finish({ ok: false, timedOut: true }), timeoutMs);
     target.addEventListener(eventName, onEvent, { once: true });
     target.addEventListener('error', onError, { once: true });
     signal?.addEventListener('abort', onAbort, { once: true });
@@ -367,6 +433,13 @@ export async function captureVideoFrameSlices(
   if (!src || signal?.aborted) {
     return { capturedCount: 0, aborted: Boolean(signal?.aborted) };
   }
+  if (isNonDirectStreamUrl(src)) {
+    return {
+      capturedCount: 0,
+      aborted: false,
+      error: describeVideoMediaError(undefined, { isNonDirect: true }),
+    };
+  }
 
   const video = document.createElement('video');
   video.muted = true;
@@ -429,7 +502,17 @@ export async function captureVideoFrameSlices(
     const useCapacitorLoader =
       Boolean(getNativeHttpClient()) && /^https?:\/\//i.test(src);
 
-    if (effectiveStreamType === 'hls' && Hls.isSupported()) {
+    const tryInitHls = async (manifestUrl: string): Promise<boolean> => {
+      if (!Hls.isSupported()) return false;
+      if (hls) {
+        try {
+          hls.destroy();
+        } catch {
+          // ignore
+        }
+        hls = null;
+      }
+      video.crossOrigin = 'anonymous';
       const CustomLoader = useCapacitorLoader
         ? createCapacitorHlsLoaderClass(params.requestHeaders, undefined, {
             useProxy: params.useProxy,
@@ -471,27 +554,45 @@ export async function captureVideoFrameSlices(
         hls!.on(Hls.Events.ERROR, (_e, data) => {
           if (data.fatal) finish(false);
         });
-        hls!.loadSource(src);
+        hls!.loadSource(manifestUrl);
         hls!.attachMedia(video);
       });
 
       if (!manifestReady || signal?.aborted) {
+        if (hls) {
+          try {
+            hls.destroy();
+          } catch {
+            // ignore
+          }
+          hls = null;
+        }
+        return false;
+      }
+
+      if (video.readyState < 1) {
+        await waitForEvent(video, 'loadedmetadata', 8000, signal);
+      }
+      return !signal?.aborted;
+    };
+
+    if (effectiveStreamType === 'hls' && Hls.isSupported()) {
+      const ok = await tryInitHls(src);
+      if (!ok || signal?.aborted) {
         return {
           capturedCount: 0,
           aborted: Boolean(signal?.aborted),
           error: signal?.aborted ? undefined : '切片初始化失败：HLS 清单加载超时或受阻',
         };
       }
-
-      if (video.readyState < 1) {
-        await waitForEvent(video, 'loadedmetadata', 8000, signal);
-      }
     } else {
       let resolvedSrc = src;
+      const isLocalProxySrc = /^http:\/\/127\.0\.0\.1:/i.test(src);
+      let usedLocalProxy = isLocalProxySrc;
       if (
         isNativeLocalProxyAvailable() &&
         /^https?:\/\//i.test(src) &&
-        !/^http:\/\/127\.0\.0\.1:/i.test(src)
+        !isLocalProxySrc
       ) {
         const proxyUrl = await registerLocalStreamProxy({
           url: src,
@@ -503,18 +604,62 @@ export async function captureVideoFrameSlices(
         });
         if (proxyUrl) {
           resolvedSrc = proxyUrl;
+          usedLocalProxy = true;
         }
       }
       if (signal?.aborted) {
         return { capturedCount: 0, aborted: true };
       }
-      video.src = resolvedSrc;
-      const metaOk = await waitForEvent(video, 'loadedmetadata', 14000, signal);
-      if (!metaOk || signal?.aborted) {
+
+      const loadDirectAttempt = async (targetSrc: string, useCrossOrigin: boolean) => {
+        if (useCrossOrigin) {
+          video.crossOrigin = 'anonymous';
+        } else {
+          video.removeAttribute('crossorigin');
+          try {
+            video.crossOrigin = null;
+          } catch {
+            // ignore
+          }
+        }
+        video.src = targetSrc;
+        try {
+          video.load();
+        } catch {
+          // ignore
+        }
+        return waitForEventWithDetail(video, 'loadedmetadata', 14000, signal);
+      };
+
+      let attempt = await loadDirectAttempt(resolvedSrc, true);
+
+      // Recovery 1: If masked/extensionless link fails SRC_NOT_SUPPORTED, try HLS.js once
+      if (!attempt.ok && !signal?.aborted && attempt.errorCode === 4 && Hls.isSupported()) {
+        const hlsOk = await tryInitHls(src);
+        if (hlsOk) {
+          attempt = { ok: true, timedOut: false };
+        }
+      }
+
+      // Recovery 2: If direct anonymous CORS mode failed (non-decode), retry once without crossOrigin
+      if (!attempt.ok && !signal?.aborted && attempt.errorCode !== 3) {
+        // If local proxy wasn't tried yet (e.g. initial proxy registration unavailable), try raw fallback without crossOrigin
+        attempt = await loadDirectAttempt(resolvedSrc, false);
+        if (!attempt.ok && !signal?.aborted && usedLocalProxy && resolvedSrc !== src) {
+          attempt = await loadDirectAttempt(src, false);
+        }
+      }
+
+      if (!attempt.ok || signal?.aborted) {
         return {
           capturedCount: 0,
           aborted: Boolean(signal?.aborted),
-          error: signal?.aborted ? undefined : '切片初始化失败：视频元数据加载失败',
+          error: signal?.aborted
+            ? undefined
+            : describeVideoMediaError(attempt.errorCode, {
+                timedOut: attempt.timedOut,
+                rawMessage: attempt.errorMessage,
+              }),
         };
       }
     }

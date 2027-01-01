@@ -705,6 +705,19 @@ export function isLikelyAdOrPreviewStreamUrl(
   return false;
 }
 
+const NON_DIRECT_STREAM_URL_RE =
+  /(?:^magnet:|\/magnet:|[?&]xt=urn:btih:|\.torrent(?:[?#]|$)|(?:^|[./])keepshare\.org(?:\/|$)|(?:^|[./])(?:mypikpak\.com|pan\.quark\.cn|drive\.quark\.cn|pan\.baidu\.com|alipan\.com|aliyundrive\.com|115\.com|lanzou[a-z]*\.com)\/s\/)/i;
+
+/**
+ * Returns true when a URL is clearly a magnet redirect, torrent file, or cloud-drive share page
+ * rather than a directly playable video stream (e.g. `https://keepshare.org/.../magnet:?xt=...`).
+ */
+export function isNonDirectStreamUrl(url: string): boolean {
+  const trimmed = (url || '').trim();
+  if (!trimmed) return false;
+  return NON_DIRECT_STREAM_URL_RE.test(trimmed);
+}
+
 /**
  * Extracts site-specific bad/preview stream hostnames that are NOT already covered by the
  * universal built-in preview filter and do NOT overlap with verified playable feature hosts.

@@ -55,3 +55,22 @@ test('extractFastEpisodeStreamFromHtml extracts iframe query param streams and d
   assert.equal(summary.usedBrowserSniff, false);
   assert.equal(summary.suggestedSitePatch?.requiresWebView, false);
 });
+
+test('extractFastEpisodeStreamFromHtml rejects magnet and cloud-share URLs even with .mp4 in query string', () => {
+  const html = `
+    <html><body>
+      <a href="https://keepshare.org/p5uj7smo/magnet:?xt=urn:btih:abc123&dn=START-663.mp4">Magnet</a>
+      <script>
+        var bad1 = "https://keepshare.org/p5uj7smo/magnet:?xt=urn:btih:abc123&dn=START-663.mp4";
+        var bad2 = "magnet:?xt=urn:btih:abc123&dn=START-663.mp4";
+        var bad3 = "https://pan.quark.cn/s/831c2b492c75#/list/share";
+        var bad4 = "https://example.com/share/page?file=movie.mp4";
+        var good = "https://cdn.example.com/v/start-663.mp4?token=xyz";
+      </script>
+      <iframe src="https://player.example.net/jx/?url=${encodeURIComponent('https://keepshare.org/p5uj7smo/magnet:?xt=urn:btih:abc123&dn=START-663.mp4')}"></iframe>
+    </body></html>
+  `;
+  const res = extractFastEpisodeStreamFromHtml(html, 'https://njavtv.com/start-663');
+  assert.deepEqual(res.streams, ['https://cdn.example.com/v/start-663.mp4?token=xyz']);
+});
+

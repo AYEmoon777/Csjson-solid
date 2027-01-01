@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertCircle,
   Camera,
   Clock,
   Loader2,
@@ -339,13 +340,16 @@ export function VideoSliceStrip({
       )}
 
       {error && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-amber-50/90 px-2 py-1 text-[10px] text-amber-800">
-          <span>{error}</span>
+        <div className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-amber-200/80 bg-amber-50/90 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-amber-800">
+          <div className="flex items-start gap-1.5 min-w-0 flex-1">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+            <span className="break-words">{error}</span>
+          </div>
           {!isCapturing && (
             <button
               type="button"
               onClick={triggerCapture}
-              className="shrink-0 font-medium text-blue-700 hover:underline"
+              className="shrink-0 self-center rounded border border-amber-300/70 bg-white px-2 py-0.5 text-[10px] font-medium text-blue-700 hover:bg-blue-50 transition-colors"
             >
               重试切片
             </button>

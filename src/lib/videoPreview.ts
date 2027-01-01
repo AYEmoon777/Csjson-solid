@@ -528,9 +528,41 @@ export async function generateVideoPreviewReel(
       }
       if (signal?.aborted) return { aborted: true };
       video.src = resolvedSrc;
-      const ok = await waitForVideoEvent(video, 'loadedmetadata', 14000, signal);
+      try {
+        video.load();
+      } catch {
+        // ignore
+      }
+      let ok = await waitForVideoEvent(video, 'loadedmetadata', 14000, signal);
+      if (!ok && !signal?.aborted && video.error?.code !== 3) {
+        video.removeAttribute('crossorigin');
+        try {
+          video.crossOrigin = null;
+        } catch {
+          // ignore
+        }
+        video.src = resolvedSrc;
+        try {
+          video.load();
+        } catch {
+          // ignore
+        }
+        ok = await waitForVideoEvent(video, 'loadedmetadata', 12000, signal);
+      }
       if (signal?.aborted) return { aborted: true };
-      if (!ok) return { error: '预览初始化失败：视频元数据加载失败' };
+      if (!ok) {
+        const code = video.error?.code;
+        return {
+          error:
+            code === 4
+              ? '预览初始化失败：当前线路格式不受支持或返回非视频页面'
+              : code === 3
+                ? '预览初始化失败：视频编码暂无法由网页解码器提取画面'
+                : code === 2
+                  ? '预览初始化失败：网络或代理连接中断'
+                  : '预览初始化失败：视频元数据加载失败',
+        };
+      }
     }
 
     if (!Number.isFinite(video.duration) || video.duration <= 2) {
