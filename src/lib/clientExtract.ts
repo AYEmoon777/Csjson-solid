@@ -1403,6 +1403,9 @@ export async function probeStreamLatencySmart(
   };
 
   const runDirectOnDevice = async (): Promise<VerifiedStreamRoute> => {
+    if (route.streamType === 'magnet') {
+      return route;
+    }
     const startedAt = Date.now();
     const res = await verifyStreamPlayability(
       {
@@ -1762,6 +1765,7 @@ export async function fastDecryptEpisodeSmart(
           elapsedMs,
           userAgent: ua,
           cookie,
+          magnets: first.magnets,
         }),
         blockedByChallenge: false,
         elapsedMs,
@@ -1785,6 +1789,7 @@ export async function fastDecryptEpisodeSmart(
       if (hit) {
         const elapsedMs = Math.max(1, Date.now() - startedAt);
         const methods = Array.from(new Set([...hit.parsed.methods, 'embed-fast-peek']));
+        const combinedMagnets = [...(first.magnets || []), ...(hit.parsed.magnets || [])];
         logs.push(`极速嵌入直解成功（${elapsedMs}ms · ${methods.join(' / ')}）`);
         return {
           verification: buildFastEpisodeVerification({
@@ -1796,12 +1801,33 @@ export async function fastDecryptEpisodeSmart(
             embedUrl: hit.embedUrl,
             userAgent: ua,
             cookie,
+            magnets: combinedMagnets.length > 0 ? combinedMagnets : undefined,
           }),
           blockedByChallenge: false,
           elapsedMs,
           logs,
         };
       }
+    }
+
+    if (first.magnets && first.magnets.length > 0) {
+      const elapsedMs = Math.max(1, Date.now() - startedAt);
+      logs.push(`极速提取到 ${first.magnets.length} 条磁力线路（${elapsedMs}ms）`);
+      return {
+        verification: buildFastEpisodeVerification({
+          detailUrl: episodeUrl,
+          title: options.title,
+          streams: [],
+          methods: first.methods,
+          elapsedMs,
+          userAgent: ua,
+          cookie,
+          magnets: first.magnets,
+        }),
+        blockedByChallenge: false,
+        elapsedMs,
+        logs,
+      };
     }
   } catch {
     // silent fallthrough

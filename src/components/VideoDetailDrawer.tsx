@@ -37,6 +37,8 @@ import {
   getStreamLinkTypeLabel,
   inferPlaybackStreamType,
 } from '../lib/streamLinkProfile';
+import { isMagnetLink } from '../lib/magnet';
+import { MagnetPlayPanel } from './MagnetPlayPanel';
 import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import {
   collectHistoryTags,
@@ -822,6 +824,14 @@ export function VideoDetailDrawer({
       getStreamVariantInfo(opt.route.streamUrl, opt.route.serverLabel, opt.route.statusText)
         .kind === 'transcoded'
   );
+  const drawerHasMagnetRoute = drawerRouteList.some(
+    (opt) =>
+      opt.route.streamType === 'magnet' ||
+      getStreamVariantInfo(opt.route.streamUrl, opt.route.serverLabel, opt.route.statusText)
+        .kind === 'magnet'
+  );
+  const activeIsMagnet =
+    activeStreamVariant.kind === 'magnet' || isMagnetLink(effectiveStreamUrl);
   const maxDrawerDurationSec = drawerRouteList.reduce(
     (max, opt) =>
       typeof opt.route.durationSeconds === 'number' &&
@@ -846,19 +856,31 @@ export function VideoDetailDrawer({
       ).kind !== 'unknown');
 
   const effectiveLinkType = activeItem?.streamLinkType || siteStreamProfile?.primaryType;
-  const expiryStatus = formatExpiryStatus(activeItem?.streamExpiresAt);
+  const lastWatchedMs = activeItem?.lastWatchedAt ? Date.parse(activeItem.lastWatchedAt) : 0;
+  const isActiveOrRecentPlay = Boolean(
+    activeStreamUrl ||
+      (Number.isFinite(lastWatchedMs) && lastWatchedMs > 0 && Date.now() - lastWatchedMs < 5 * 60_000)
+  );
+  const expiryStatus = formatExpiryStatus(activeItem?.streamExpiresAt, Date.now(), {
+    isActiveOrRecent: isActiveOrRecentPlay,
+  });
   const linkTypeBadgeText = (() => {
     if (!effectiveLinkType) return '';
-    if (effectiveLinkType === 'signed_expiring' && expiryStatus?.expired) return '签名已过期';
+    if (effectiveLinkType === 'signed_expiring' && expiryStatus?.expired) {
+      return expiryStatus.softExpired ? '时效宽限' : '签名已过期';
+    }
     return getStreamLinkTypeLabel(effectiveLinkType);
   })();
   const linkTypeBadgeClass = (() => {
     if (effectiveLinkType === 'static_direct') return 'bg-emerald-50 text-emerald-700';
     if (effectiveLinkType === 'header_or_cookie') return 'bg-sky-50 text-sky-700';
     if (effectiveLinkType === 'signed_expiring') {
-      return expiryStatus?.expired
-        ? 'bg-rose-50 text-rose-700'
-        : 'bg-amber-50 text-amber-700';
+      if (expiryStatus?.expired) {
+        return expiryStatus.softExpired
+          ? 'bg-amber-50 text-amber-800 border border-amber-200/80'
+          : 'bg-rose-50 text-rose-700';
+      }
+      return 'bg-amber-50 text-amber-700';
     }
     return 'bg-slate-100 text-slate-600';
   })();
@@ -1124,8 +1146,8 @@ export function VideoDetailDrawer({
                     </span>
                   )}
                 </div>
-                {(drawerHasOriginalRoute || drawerHasTranscodedRoute) && (
-                  <div className="flex items-center gap-1.5 text-[10px] whitespace-nowrap">
+                {(drawerHasOriginalRoute || drawerHasTranscodedRoute || drawerHasMagnetRoute) && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] whitespace-nowrap">
                     {drawerHasOriginalRoute && (
                       <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 font-medium text-emerald-800">
                         <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
@@ -1136,6 +1158,12 @@ export function VideoDetailDrawer({
                       <span className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200/80 px-1.5 py-0.5 font-medium text-amber-800">
                         <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                         转码
+                      </span>
+                    )}
+                    {drawerHasMagnetRoute && (
+                      <span className="inline-flex items-center gap-1 rounded bg-violet-50 border border-violet-200/80 px-1.5 py-0.5 font-medium text-violet-800">
+                        <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
+                        磁力
                       </span>
                     )}
                   </div>
@@ -1261,10 +1289,32 @@ export function VideoDetailDrawer({
 
               {onSelectRoute && (
                 <p className="text-[10.5px] text-slate-400 leading-snug">
-                  点击可直接切换线路，色块固定区分原画 / 转码，仅边框标记当前选中
+                  点击可直接切换线路，色块固定区分原画 / 转码 / 磁力，仅边框标记当前选中
                 </p>
               )}
             </div>
+          )}
+
+          {/* Magnet playback card when active stream is a magnet link */}
+          {activeIsMagnet && effectiveStreamUrl && (
+            <MagnetPlayPanel
+              compact
+              magnetUrl={effectiveStreamUrl}
+              gatewayUrl={
+                activeItem?.pageUrl && /^https?:\/\//i.test(activeItem.pageUrl) && isMagnetLink(activeItem.pageUrl)
+                  ? activeItem.pageUrl
+                  : undefined
+              }
+              title={displayTitle}
+              onOpenInAppBrowser={
+                onOpenInBrowser
+                  ? (url) => {
+                      onCloseRef.current();
+                      onOpenInBrowser(url, activeItem?.useProxy);
+                    }
+                  : undefined
+              }
+            />
           )}
 
           {/* Embedded series line & episode switcher (when playing/inspecting a series) */}
@@ -1393,7 +1443,7 @@ export function VideoDetailDrawer({
                       </span>
                     )}
                     <span className={`px-1.5 py-0.5 rounded text-[10.5px] font-semibold leading-none ${linkTypeBadgeClass}`}>
-                      {linkTypeReasonParts.headline}
+                      {linkTypeBadgeText || linkTypeReasonParts.headline}
                     </span>
                     {linkTypeReasonParts.cdnHost && (
                       <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200/80 text-slate-600 text-[10.5px] font-mono leading-none whitespace-nowrap max-w-full truncate">

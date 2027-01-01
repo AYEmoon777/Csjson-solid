@@ -1534,6 +1534,52 @@ export async function launchExternalPlayer(options: {
   return { launched: false, reason: 'web_preview' };
 }
 
+/**
+ * Launches a magnet link (`magnet:?xt=urn:btih:...`) in an installed native torrent/cloud player
+ * (e.g., PikPak, 115, TorrServe, VLC, LibreTorrent) via Android ACTION_VIEW without a video/* MIME override.
+ * Falls back to copying the pure magnet URI in web preview mode.
+ */
+export async function openMagnetPlayer(options: {
+  magnetUri: string;
+  title?: string;
+  packageName?: string;
+}): Promise<{ launched: boolean; usedChooser?: boolean; fallbackCopied?: boolean; reason?: string }> {
+  const trimmed = (options.magnetUri || '').trim();
+  if (!/^magnet:\?/i.test(trimmed) || !/[?&]xt=urn:(?:btih|btmh):/i.test(trimmed)) {
+    return { launched: false, reason: 'invalid_magnet' };
+  }
+
+  const plugin = getNativeBrowserPlugin();
+  if (plugin && typeof plugin.openExternalPlayer === 'function') {
+    try {
+      const pkg =
+        options.packageName && options.packageName !== SYSTEM_PLAYER_CHOOSER_PKG
+          ? options.packageName
+          : SYSTEM_PLAYER_CHOOSER_PKG;
+      const res = await plugin.openExternalPlayer({
+        url: trimmed,
+        packageName: pkg,
+        title: options.title,
+      });
+      if (res?.launched) {
+        return { launched: true, usedChooser: Boolean(res.usedChooser) };
+      }
+    } catch {
+      return { launched: false, reason: 'native_launch_failed' };
+    }
+  }
+
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(trimmed);
+      return { launched: false, fallbackCopied: true, reason: 'web_preview' };
+    }
+  } catch {
+    // ignore clipboard fallback error
+  }
+  return { launched: false, reason: 'web_preview' };
+}
+
 export interface NativeAppInfo {
   packageName: string;
   versionName: string;

@@ -9,6 +9,11 @@ import {
   resolveBestBrowserStreamHeaders,
 } from './autoDecrypt.ts';
 import { isAntiBotChallengeHtml } from './fallbackExtract.ts';
+import {
+  extractMagnetLinksFromHtml,
+  formatShortInfoHash,
+  type ParsedMagnetLink,
+} from './magnet.ts';
 import type {
   PlaybackVerificationSummary,
   VerifiedStreamRoute,
@@ -19,6 +24,7 @@ export interface FastEpisodeExtractResult {
   streams: string[];
   embeds: string[];
   methods: string[];
+  magnets?: ParsedMagnetLink[];
 }
 
 const STREAM_EXT_RE =
@@ -222,11 +228,16 @@ export function extractFastEpisodeStreamFromHtml(
   }
 
   const orderedStreams = rankAndFilterExtractedStreams(Array.from(streamSet), pageUrl);
+  const magnets = extractMagnetLinksFromHtml(html, 6);
+  if (magnets.length > 0) {
+    methods.add('magnet-fast');
+  }
   return {
     blockedByChallenge: false,
     streams: orderedStreams,
     embeds: Array.from(embedSet).slice(0, 6),
     methods: Array.from(methods),
+    ...(magnets.length > 0 ? { magnets } : {}),
   };
 }
 
@@ -246,8 +257,9 @@ export function buildFastEpisodeVerification(params: {
   embedUrl?: string;
   userAgent?: string;
   cookie?: string;
+  magnets?: ParsedMagnetLink[];
 }): PlaybackVerificationSummary {
-  const routes: VerifiedStreamRoute[] = params.streams.slice(0, 6).map((streamUrl, idx) => {
+  const directRoutes: VerifiedStreamRoute[] = params.streams.slice(0, 6).map((streamUrl, idx) => {
     const headers = resolveBestBrowserStreamHeaders(
       { url: streamUrl, referer: params.embedUrl || params.detailUrl },
       params.detailUrl,
@@ -270,7 +282,30 @@ export function buildFastEpisodeVerification(params: {
     };
   });
 
-  const best = routes[0];
+  const magnetRoutes: VerifiedStreamRoute[] = (params.magnets || []).slice(0, 6).map((m, idx) => {
+    const hashTag = formatShortInfoHash(m.infoHash);
+    const labelPrefix = m.isWrapped && m.wrapperHost?.includes('keepshare') ? 'KeepShare 磁力' : '磁力线路';
+    return {
+      serverLabel: `${labelPrefix} ${idx + 1}`,
+      embedUrl: m.isWrapped ? m.rawUrl : params.embedUrl,
+      streamUrl: m.magnetUri,
+      streamType: 'magnet' as const,
+      decryptionChain: ['magnet-fast'],
+      capturedHeaders: {
+        ...(params.detailUrl ? { referer: params.detailUrl } : {}),
+        ...(params.userAgent ? { userAgent: params.userAgent } : {}),
+      },
+      playable: true,
+      decryptLatencyMs: Math.max(1, Math.round(params.elapsedMs)),
+      statusText: m.displayName
+        ? `磁力直链 · ${m.displayName}${m.isWrapped && m.wrapperHost ? ` (${m.wrapperHost})` : ''}`
+        : `磁力直链${hashTag ? ` · ${hashTag}` : ''}${m.isWrapped && m.wrapperHost ? ` (${m.wrapperHost})` : ''}`,
+      source: 'http-decrypt' as const,
+    };
+  });
+
+  const routes = [...directRoutes, ...magnetRoutes];
+  const best = directRoutes[0] || magnetRoutes[0];
   return {
     verifiedAt: new Date().toISOString(),
     status: routes.length > 0 ? 'playable' : 'failed',

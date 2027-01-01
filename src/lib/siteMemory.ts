@@ -209,7 +209,7 @@ export function buildSolutionSummary(input: {
   searchUrlTemplate?: string;
   dynamicPlayer?: DynamicPlayerConfig;
   decryptionMethods?: string[];
-  bestStreamType?: 'hls' | 'mp4' | 'dash';
+  bestStreamType?: 'hls' | 'mp4' | 'dash' | 'magnet';
   requiresReferer?: boolean;
 }): string {
   const parts: string[] = [];

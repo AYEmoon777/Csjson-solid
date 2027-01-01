@@ -72,5 +72,21 @@ test('extractFastEpisodeStreamFromHtml rejects magnet and cloud-share URLs even 
   `;
   const res = extractFastEpisodeStreamFromHtml(html, 'https://njavtv.com/start-663');
   assert.deepEqual(res.streams, ['https://cdn.example.com/v/start-663.mp4?token=xyz']);
+  assert.ok(res.magnets && res.magnets.length === 1);
+  assert.equal(res.magnets[0].wrapperHost, 'keepshare.org');
+
+  const summary = buildFastEpisodeVerification({
+    detailUrl: 'https://njavtv.com/start-663',
+    title: 'START-663',
+    streams: res.streams,
+    methods: res.methods,
+    elapsedMs: 120,
+    magnets: res.magnets,
+  });
+  assert.equal(summary.routes.length, 2);
+  assert.equal(summary.routes[0].streamType, 'mp4');
+  assert.equal(summary.routes[1].streamType, 'magnet');
+  assert.match(summary.routes[1].serverLabel, /磁力/);
+  assert.match(summary.routes[1].embedUrl || '', /keepshare\.org/);
 });
 

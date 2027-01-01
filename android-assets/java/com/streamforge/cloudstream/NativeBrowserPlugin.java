@@ -1060,8 +1060,11 @@ public class NativeBrowserPlugin extends Plugin {
     @PluginMethod
     public void openExternalPlayer(PluginCall call) {
         String url = call.getString("url", "");
-        if (!isAllowedHttpUrl(url)) {
-            call.reject("Only http/https URLs are allowed");
+        String trimmedUrl = url == null ? "" : url.trim();
+        boolean isMagnet = trimmedUrl.toLowerCase(Locale.ROOT).startsWith("magnet:?")
+                && trimmedUrl.toLowerCase(Locale.ROOT).contains("xt=urn:");
+        if (!isMagnet && !isAllowedHttpUrl(trimmedUrl)) {
+            call.reject("Only http/https or magnet URLs are allowed");
             return;
         }
         Activity activity = getActivity();
@@ -1070,7 +1073,6 @@ public class NativeBrowserPlugin extends Plugin {
             return;
         }
 
-        String trimmedUrl = url.trim();
         Uri streamUri = Uri.parse(trimmedUrl);
         String packageName = call.getString("packageName", "");
         if (packageName != null) packageName = packageName.trim();
@@ -1080,7 +1082,11 @@ public class NativeBrowserPlugin extends Plugin {
         String userAgent = sanitizeHeaderValue(call.getString("userAgent", ""));
 
         Intent intent = new Intent(Intent.ACTION_VIEW);
-        intent.setDataAndType(streamUri, "video/*");
+        if (isMagnet) {
+            intent.setData(streamUri);
+        } else {
+            intent.setDataAndType(streamUri, "video/*");
+        }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         if (title != null && !title.trim().isEmpty()) {
             intent.putExtra("title", title.trim());

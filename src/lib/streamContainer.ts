@@ -1,3 +1,5 @@
+import { isMagnetLink } from './magnet.ts';
+
 export type StreamContainerType =
   | 'mpegts'
   | 'mkv'
@@ -466,11 +468,11 @@ export function shouldProactivelySniffStreamContainer(url: string): boolean {
   return false;
 }
 
-export type StreamVariantKind = 'original' | 'transcoded' | 'unknown';
+export type StreamVariantKind = 'original' | 'transcoded' | 'magnet' | 'unknown';
 
 export interface StreamVariantInfo {
   kind: StreamVariantKind;
-  /** Compact human label: '原画' | '转码' | '' */
+  /** Compact human label: '原画' | '转码' | '磁力' | '' */
   label: string;
   /** Explanation tooltip */
   reason: string;
@@ -511,6 +513,11 @@ export function classifyStreamVariant(
   const decodedUrl = rawUrl ? safeDecodeUrlForVariant(rawUrl) : '';
   const hintText = hints.filter((h): h is string => Boolean(h && h.trim())).join(' ');
 
+  // Magnet links & wrapped magnet gateways (e.g. keepshare.org/.../magnet:...) always get their own tag.
+  if (isMagnetLink(rawUrl) || isMagnetLink(decodedUrl) || /磁力|(?<![a-z])magnet(?![a-z])/i.test(hintText)) {
+    return 'magnet';
+  }
+
   // Check transcoded indicators first so explicit transcode markers always win.
   if (
     /[?&](?:category|type|mode|kind|profile|variant|fmt|quality|src)=transcod(?:e|ed|ing)\b/i.test(decodedUrl) ||
@@ -541,6 +548,23 @@ export function getStreamVariantInfo(
 ): StreamVariantInfo {
   const kind = classifyStreamVariant(url, ...hints);
   const rawUrl = (url || '').trim();
+  if (kind === 'magnet') {
+    const reason = /keepshare\.org/i.test(rawUrl)
+      ? '磁力链接（KeepShare 云播封装）· 支持唤起本机播放器或在线云播'
+      : '磁力链接（BT/P2P）· 支持唤起本机磁力播放器或 Webtor 在线播放';
+    return {
+      kind,
+      label: '磁力',
+      reason,
+      chipFillClass: 'bg-violet-50',
+      chipBorderClass: 'border-violet-200/90 hover:border-violet-400',
+      chipActiveBorderClass: 'border-blue-600 ring-2 ring-blue-500/35 shadow-xs',
+      chipTextClass: 'text-violet-950',
+      chipTagClass: 'bg-violet-100/90 text-violet-800',
+      badgeClass: 'bg-violet-100/90 text-violet-800 border border-violet-200/80',
+      dotClass: 'bg-violet-500',
+    };
+  }
   if (kind === 'original') {
     const reason = /[?&]category=original\b/i.test(rawUrl)
       ? '原始视频直链（category=original）'

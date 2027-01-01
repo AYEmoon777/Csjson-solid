@@ -205,8 +205,13 @@ export function formatTtlDuration(ttlSeconds?: number): string {
   return `约 ${Math.round(ttlSeconds / 86400)} 天`;
 }
 
-export function formatExpiryStatus(expiresAt?: string, nowMs = Date.now()): {
+export function formatExpiryStatus(
+  expiresAt?: string,
+  nowMs = Date.now(),
+  options?: { isActiveOrRecent?: boolean }
+): {
   expired: boolean;
+  softExpired?: boolean;
   label: string;
 } | null {
   if (!expiresAt) return null;
@@ -215,6 +220,21 @@ export function formatExpiryStatus(expiresAt?: string, nowMs = Date.now()): {
   const diffSec = Math.round((expMs - nowMs) / 1000);
   if (diffSec <= 15) {
     const agoSec = Math.max(0, Math.round((nowMs - expMs) / 1000));
+    const agoText =
+      agoSec < 60
+        ? '已过签发窗口'
+        : agoSec < 3600
+          ? `已过 ${Math.round(agoSec / 60)} 分钟`
+          : agoSec < 86400
+            ? `已过 ${Math.round(agoSec / 3600)} 小时`
+            : `已过 ${Math.round(agoSec / 86400)} 天`;
+    if (options?.isActiveOrRecent) {
+      return {
+        expired: true,
+        softExpired: true,
+        label: `签名时间${agoText} · 当前仍可播放（可能存在设备时钟偏差或仅首请求校验）`,
+      };
+    }
     if (agoSec < 60) return { expired: true, label: '已过期' };
     if (agoSec < 3600) return { expired: true, label: `已过期 ${Math.round(agoSec / 60)} 分钟` };
     if (agoSec < 86400) return { expired: true, label: `已过期 ${Math.round(agoSec / 3600)} 小时` };
@@ -322,13 +342,15 @@ export function analyzeStreamLink(input: AnalyzeStreamLinkInput): StreamLinkAnal
       (input.hasCookie && ANTI_BOT_COOKIE_HINT.test(String(input.hasCookie)))
   );
 
-  // Only treat parsed expiry as a meaningful TTL when it's in the future (or within 2 minutes)
+  // Only treat parsed expiry as a meaningful TTL/expiry when it's in the future at capture time.
+  // Some CDNs (e.g. Nginx secure_link / acek-cdn `?t=...&s=...&e=...`) either use `e` as an issued
+  // timestamp, have minor clock skew vs phone time, or only verify expiry on initial playlist fetch.
   let expiresAt: string | undefined;
   let ttlSeconds: number | undefined;
   if (detectedExpiryMs !== null && Number.isFinite(detectedExpiryMs)) {
-    expiresAt = new Date(detectedExpiryMs).toISOString();
     const rawDiffSec = Math.round((detectedExpiryMs - nowMs) / 1000);
     if (rawDiffSec > 0 && rawDiffSec <= 30 * 86400) {
+      expiresAt = new Date(detectedExpiryMs).toISOString();
       ttlSeconds = rawDiffSec;
     }
   }

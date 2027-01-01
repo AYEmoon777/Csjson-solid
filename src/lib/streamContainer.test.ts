@@ -305,6 +305,14 @@ test('classifyStreamVariant and getStreamVariantInfo distinguish original vs tra
   // Active border class must NOT override background fill color block
   assert.doesNotMatch(origInfo.chipActiveBorderClass, /\bbg-/);
   assert.doesNotMatch(transInfo.chipActiveBorderClass, /\bbg-/);
+
+  const magInfo = getStreamVariantInfo(
+    'https://keepshare.org/p5uj7smo/magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=START-663.mp4'
+  );
+  assert.equal(magInfo.kind, 'magnet');
+  assert.equal(magInfo.label, '磁力');
+  assert.match(magInfo.chipFillClass, /violet/);
+  assert.doesNotMatch(magInfo.chipActiveBorderClass, /\bbg-/);
 });
 
 test('parseMp4DurationSeconds extracts real duration from mvhd v0/v1 faststart and tail slices', () => {

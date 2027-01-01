@@ -21,6 +21,7 @@ import {
   Info,
   Loader2,
   Lock,
+  Magnet,
   MinusCircle,
   Play,
   Plus,
@@ -121,11 +122,13 @@ import {
   listAvailableExternalPlayers,
   listNativePlayerGestures,
   openNativeBrowser,
+  openMagnetPlayer,
   sniffNativePlayback,
   solveNativeChallenge,
   subscribeSavedPlayerGesturesChanged,
   type SavedPlayerGesture,
 } from '../lib/nativeBrowser';
+import { isMagnetLink } from '../lib/magnet';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
   getRouteDurationRatioPct,
@@ -143,6 +146,7 @@ import { AutoPipelinePanel } from './AutoPipelinePanel';
 import { DebugLogConsole } from './DebugLogConsole';
 import { GestureMemoryPanel } from './GestureMemoryPanel';
 import { InAppBrowser, type InAppBrowserCapture } from './InAppBrowser';
+import { MagnetPlayPanel } from './MagnetPlayPanel';
 import { PlaybackPreviewPlayer } from './PlaybackPreviewPlayer';
 import { SeriesEpisodePanel } from './SeriesEpisodePanel';
 import { SiteCheckBadges } from './SiteCheckBadges';
@@ -3185,6 +3189,21 @@ export function ExtractorWorkbench({
     }
   ) {
     const targetSite = overrides?.site || selectedSite;
+    if (route.streamType === 'magnet' || isMagnetLink(route.streamUrl)) {
+      const res = await openMagnetPlayer({
+        magnetUri: route.streamUrl,
+        title: pv.testedTitle || targetSite?.name || route.serverLabel,
+      });
+      setPlayerActionNotice({
+        routeIdx: originalRouteIdx,
+        text: res.launched
+          ? '已唤起本机磁力播放器打开该磁力链接'
+          : res.fallbackCopied
+            ? '网页预览环境已复制纯磁力链接，可点击下方「KeepShare 云播」或「Webtor 在线播」直接播放'
+            : '未检测到本机磁力播放器，请使用下方「Webtor 在线播」或复制至网盘打开',
+      });
+      return;
+    }
     const isAlreadyPlayingThisRoute =
       (Boolean(activeGlobalStreamUrl) && activeGlobalStreamUrl === route.streamUrl) ||
       (Boolean(previewRoute?.rawUrl) && previewRoute?.rawUrl === route.streamUrl);
@@ -8588,11 +8607,18 @@ export function ExtractorWorkbench({
                               ({ route: r }) =>
                                 getStreamVariantInfo(r.streamUrl, r.serverLabel, r.statusText).kind === 'transcoded'
                             );
+                            const hasMagnetRoute = visibleRoutesWithIdx.some(
+                              ({ route: r }) =>
+                                r.streamType === 'magnet' ||
+                                getStreamVariantInfo(r.streamUrl, r.serverLabel, r.statusText).kind === 'magnet'
+                            );
                             const activeRouteVariant = getStreamVariantInfo(
                               route.streamUrl,
                               route.serverLabel,
                               route.statusText
                             );
+                            const activeRouteIsMagnet =
+                              route.streamType === 'magnet' || activeRouteVariant.kind === 'magnet';
                             const maxRouteDurationSec = visibleRoutesWithIdx.reduce(
                               (max, x) =>
                                 typeof x.route.durationSeconds === 'number' &&
@@ -8627,8 +8653,8 @@ export function ExtractorWorkbench({
                                     <span className="font-semibold text-slate-800 whitespace-nowrap">
                                       线路列表 ({visibleRoutesWithIdx.length})
                                     </span>
-                                    {(hasOriginalRoute || hasTranscodedRoute) && (
-                                      <span className="inline-flex items-center gap-1.5 text-[10px] text-slate-500 whitespace-nowrap">
+                                    {(hasOriginalRoute || hasTranscodedRoute || hasMagnetRoute) && (
+                                      <span className="inline-flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500 whitespace-nowrap">
                                         {hasOriginalRoute && (
                                           <span className="inline-flex items-center gap-1 rounded bg-emerald-50 border border-emerald-200/80 px-1.5 py-0.5 text-emerald-800">
                                             <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
@@ -8639,6 +8665,12 @@ export function ExtractorWorkbench({
                                           <span className="inline-flex items-center gap-1 rounded bg-amber-50 border border-amber-200/80 px-1.5 py-0.5 text-amber-800">
                                             <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
                                             转码
+                                          </span>
+                                        )}
+                                        {hasMagnetRoute && (
+                                          <span className="inline-flex items-center gap-1 rounded bg-violet-50 border border-violet-200/80 px-1.5 py-0.5 text-violet-800">
+                                            <span className="h-1.5 w-1.5 rounded-full bg-violet-500" />
+                                            磁力
                                           </span>
                                         )}
                                       </span>
@@ -8934,14 +8966,18 @@ export function ExtractorWorkbench({
                                           void handleOpenPreview(pv, route, originalIdx);
                                         }}
                                         className={`inline-flex items-center gap-0.5 sm:gap-1 rounded px-1.5 sm:px-2.5 py-1 text-[10px] sm:text-[11px] font-medium transition-colors whitespace-nowrap ${
-                                          isActivePlaying
-                                            ? 'border border-emerald-200 bg-emerald-50 text-emerald-700 cursor-not-allowed'
-                                            : isTriggeringThisRoute
-                                              ? 'border border-blue-200 bg-blue-50 text-blue-700 cursor-not-allowed opacity-90'
-                                              : 'bg-blue-600 text-white hover:bg-blue-700'
+                                          activeRouteIsMagnet
+                                            ? 'bg-violet-600 text-white hover:bg-violet-700'
+                                            : isActivePlaying
+                                              ? 'border border-emerald-200 bg-emerald-50 text-emerald-700 cursor-not-allowed'
+                                              : isTriggeringThisRoute
+                                                ? 'border border-blue-200 bg-blue-50 text-blue-700 cursor-not-allowed opacity-90'
+                                                : 'bg-blue-600 text-white hover:bg-blue-700'
                                         }`}
                                       >
-                                        {isActivePlaying ? (
+                                        {activeRouteIsMagnet ? (
+                                          <Magnet className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
+                                        ) : isActivePlaying ? (
                                           <Check className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
                                         ) : isTriggeringThisRoute ? (
                                           <Loader2 className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0 animate-spin" />
@@ -8949,11 +8985,13 @@ export function ExtractorWorkbench({
                                           <Play className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
                                         )}
                                         <span>
-                                          {isActivePlaying
-                                            ? '正在播放'
-                                            : isTriggeringThisRoute
-                                              ? '播放启动中'
-                                              : '预览试播'}
+                                          {activeRouteIsMagnet
+                                            ? '磁力播放'
+                                            : isActivePlaying
+                                              ? '正在播放'
+                                              : isTriggeringThisRoute
+                                                ? '播放启动中'
+                                                : '预览试播'}
                                         </span>
                                       </button>
                                     )}
@@ -8992,22 +9030,30 @@ export function ExtractorWorkbench({
                                       ) : (
                                         <Copy className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
                                       )}
-                                      <span>{copiedRouteIdx === originalIdx ? '已复制' : '复制直链'}</span>
+                                      <span>
+                                        {copiedRouteIdx === originalIdx
+                                          ? '已复制'
+                                          : activeRouteIsMagnet
+                                            ? '复制磁力'
+                                            : '复制直链'}
+                                      </span>
                                     </button>
-                                    <button
-                                      type="button"
-                                      disabled={isRouteProbing}
-                                      onClick={() => void handleProbeRoutes(pv, route.streamUrl)}
-                                      className="inline-flex items-center gap-0.5 sm:gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap"
-                                    >
-                                      {isRouteProbing ? (
-                                        <Loader2 className="h-2.5 w-2.5 sm:h-3 sm:w-3 animate-spin text-blue-600 shrink-0" />
-                                      ) : (
-                                        <Zap className="h-2.5 w-2.5 sm:h-3 sm:w-3 text-blue-600 shrink-0" />
-                                      )}
-                                      <span>测速</span>
-                                    </button>
-                                    {route.playable && defaultExternalPlayer && (
+                                    {!activeRouteIsMagnet && (
+                                      <button
+                                        type="button"
+                                        disabled={isRouteProbing}
+                                        onClick={() => void handleProbeRoutes(pv, route.streamUrl)}
+                                        className="inline-flex items-center gap-0.5 sm:gap-1 rounded border border-slate-200 bg-white px-1.5 sm:px-2 py-1 text-[10px] sm:text-[11px] font-medium text-slate-700 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700 disabled:opacity-60 transition-colors whitespace-nowrap"
+                                      >
+                                        {isRouteProbing ? (
+                                          <Loader2 className="h-2.5 w-2.5 sm:h-3 sm:w-3 animate-spin text-blue-600 shrink-0" />
+                                        ) : (
+                                          <Zap className="h-2.5 w-2.5 sm:h-3 sm:w-3 text-blue-600 shrink-0" />
+                                        )}
+                                        <span>测速</span>
+                                      </button>
+                                    )}
+                                    {route.playable && !activeRouteIsMagnet && defaultExternalPlayer && (
                                       <button
                                         type="button"
                                         data-testid={`default-external-player-chip-${originalIdx}`}
@@ -9152,9 +9198,28 @@ export function ExtractorWorkbench({
                                     )}
                                   </div>
 
+                                  {activeRouteIsMagnet && (
+                                    <MagnetPlayPanel
+                                      magnetUrl={route.streamUrl}
+                                      gatewayUrl={
+                                        route.embedUrl && /^https?:\/\//i.test(route.embedUrl) && isMagnetLink(route.embedUrl)
+                                          ? route.embedUrl
+                                          : undefined
+                                      }
+                                      title={pv.testedTitle || selectedSite?.name || route.serverLabel}
+                                      onOpenInAppBrowser={(url) =>
+                                        void handleOpenInAppBrowser(url, {
+                                          verifyOnly: false,
+                                          autoCloseOnStream: false,
+                                        })
+                                      }
+                                    />
+                                  )}
+
                                   {selectedSite &&
                                     route.playable &&
-                                    (route.streamType === 'hls' || route.streamType === 'mp4') && (() => {
+                                    (route.streamType === 'hls' || route.streamType === 'mp4') &&
+                                    !activeRouteIsMagnet && (() => {
                                       const sKey = buildSliceKey(
                                         selectedSite.id,
                                         pv.testedDetailUrl || '',

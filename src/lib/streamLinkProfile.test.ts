@@ -113,6 +113,18 @@ test('isStreamLinkKnownExpired and chooseFastRecoveryPhase drive fast replay dec
     formatExpiryStatus('2026-12-27T11:50:00.000Z', nowMs)?.expired,
     true
   );
+  const soft = formatExpiryStatus('2026-12-27T11:58:00.000Z', nowMs, { isActiveOrRecent: true });
+  assert.equal(soft?.expired, true);
+  assert.equal(soft?.softExpired, true);
+  assert.match(soft?.label || '', /仍可播放/);
+
+  const pastEpochSec = Math.floor((nowMs - 120_000) / 1000);
+  const acekRes = analyzeStreamLink({
+    streamUrl: `https://hgc0uswxhnn8.acek-cdn.com/hls2/01/master.m3u8?t=abc&s=123&e=${pastEpochSec}`,
+    nowMs,
+  });
+  assert.equal(acekRes.type, 'signed_expiring');
+  assert.equal(acekRes.expiresAt, undefined);
 
   // Site memory template requiring cookie skips doomed silent sniff
   assert.equal(

@@ -176,7 +176,7 @@ export function createSemaphore(maxPermits: number) {
 
 export interface RankableRouteLike {
   streamUrl: string;
-  streamType: 'hls' | 'mp4' | 'dash';
+  streamType: 'hls' | 'mp4' | 'dash' | 'magnet';
   playable: boolean;
   isAdSuspect?: boolean;
   isShortClip?: boolean;
@@ -239,6 +239,9 @@ export function rankRoutesBySpeedAndQuality<T extends RankableRouteLike>(
   const isDisguised = options?.isDisguised ?? (() => false);
   return [...routes].sort((a, b) => {
     if (a.playable !== b.playable) return Number(b.playable) - Number(a.playable);
+    const magA = a.streamType === 'magnet';
+    const magB = b.streamType === 'magnet';
+    if (magA !== magB) return Number(magA) - Number(magB);
     if (Boolean(a.isAdSuspect) !== Boolean(b.isAdSuspect)) {
       return Number(Boolean(a.isAdSuspect)) - Number(Boolean(b.isAdSuspect));
     }

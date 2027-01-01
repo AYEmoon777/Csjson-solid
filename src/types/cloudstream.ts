@@ -151,7 +151,7 @@ export interface VerifiedStreamRoute {
   serverLabel: string;
   embedUrl?: string;
   streamUrl: string;
-  streamType: 'hls' | 'mp4' | 'dash';
+  streamType: 'hls' | 'mp4' | 'dash' | 'magnet';
   decryptionChain: string[];
   capturedHeaders: CapturedStreamHeaders;
   capturedKeys?: CapturedDecryptKeys;
@@ -233,7 +233,7 @@ export interface PlaybackVerificationSummary {
   playableCount: number;
   totalRoutesTested: number;
   bestStreamUrl?: string;
-  bestStreamType?: 'hls' | 'mp4' | 'dash';
+  bestStreamType?: 'hls' | 'mp4' | 'dash' | 'magnet';
   bestHeaders?: CapturedStreamHeaders;
   bestVideoSpec?: VideoSpecInfo;
   decryptionMethods: string[];
@@ -590,7 +590,7 @@ export interface SiteMemoryRecord {
   learnedScripts?: string[];
   /** Site-specific non-universal bad/preview stream hosts learned during verification */
   ignoredStreamHosts?: string[];
-  bestStreamType?: 'hls' | 'mp4' | 'dash';
+  bestStreamType?: 'hls' | 'mp4' | 'dash' | 'magnet';
   requiresReferer?: boolean;
   /** Learned playback direct-link type & fast replay strategy template for this site */
   streamLinkProfile?: SiteStreamLinkProfile;
