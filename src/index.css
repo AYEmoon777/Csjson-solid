@@ -6,6 +6,19 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
+/* Transparent punch-hole mode for same-window in-Activity native ExoPlayer (keeps video alpha strictly 1.0) */
+html[data-sf-native-hole="1"],
+html[data-sf-native-hole="1"] body,
+html[data-sf-native-hole="1"] #sf-app-root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+html[data-sf-native-hole="1"] [data-sf-hole-target="true"] {
+  clip-path: var(--sf-dock-hole-clip, none);
+  -webkit-clip-path: var(--sf-dock-hole-clip, none);
+}
+
 @layer base {
   html, body {
     overscroll-behavior-y: none;

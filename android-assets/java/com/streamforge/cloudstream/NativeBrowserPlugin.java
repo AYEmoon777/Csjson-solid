@@ -147,11 +147,26 @@ public class NativeBrowserPlugin extends Plugin {
     private final Object pluginRelayLock = new Object();
     private volatile WebViewStreamRelay pluginStreamRelay = null;
 
+    private void registerActivityDockHost() {
+        try {
+            Activity activity = getActivity();
+            WebView wv = getBridge() != null ? getBridge().getWebView() : null;
+            if (activity != null) {
+                View content = activity.findViewById(android.R.id.content);
+                if (content instanceof ViewGroup) {
+                    FloatingPipService.setDockHostStatic((ViewGroup) content, wv);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     @Override
     public void load() {
         super.load();
         CrashLogManager.install(getContext());
         ProxyRouter.init(getContext());
+        registerActivityDockHost();
         mainHandler.postDelayed(new Runnable() {
             @Override
             public void run() {
@@ -3767,11 +3782,23 @@ public class NativeBrowserPlugin extends Plugin {
         try {
             if (getBridge() != null && getBridge().getWebView() != null) {
                 WebView wv = getBridge().getWebView();
-                int[] loc = new int[2];
-                wv.getLocationOnScreen(loc);
-                originX = loc[0];
-                originY = loc[1];
                 density = wv.getResources().getDisplayMetrics().density;
+                if (FloatingPipService.isInActivityDockAvailable() && getActivity() != null) {
+                    View content = getActivity().findViewById(android.R.id.content);
+                    if (content != null) {
+                        int[] wvLoc = new int[2];
+                        int[] hostLoc = new int[2];
+                        wv.getLocationInWindow(wvLoc);
+                        content.getLocationInWindow(hostLoc);
+                        originX = wvLoc[0] - hostLoc[0];
+                        originY = wvLoc[1] - hostLoc[1];
+                    }
+                } else {
+                    int[] loc = new int[2];
+                    wv.getLocationOnScreen(loc);
+                    originX = loc[0];
+                    originY = loc[1];
+                }
             }
         } catch (Exception ignored) {
         }
@@ -3795,6 +3822,7 @@ public class NativeBrowserPlugin extends Plugin {
         ret.put("firstFrameRendered", FloatingPipService.isFirstFrameRendered());
         ret.put("warmingUp", FloatingPipService.isWarmingUpState());
         ret.put("allowDockMode", FloatingPipService.isAllowDockMode());
+        ret.put("inActivityDock", FloatingPipService.isInActivityDockAvailable());
         ret.put("launchSeq", FloatingPipService.getLaunchSeq());
         ret.put("revealed", FloatingPipService.isRevealed());
         ret.put("mode", FloatingPipService.getMode());
@@ -4402,17 +4430,19 @@ public class NativeBrowserPlugin extends Plugin {
         final double cssOffY = call.getDouble("offsetY", 0.0);
         final int radiusDp = Math.max(0, call.getInt("radiusDp", 0));
         final boolean visible = call.getBoolean("visible", true);
-        final float alpha = call.hasOption("alpha")
-                ? (float) Math.max(0.0, Math.min(1.0, call.getDouble("alpha", 1.0)))
-                : 1.0f;
 
-        mainHandler.post(new Runnable() {
+        Runnable apply = new Runnable() {
             @Override
             public void run() {
                 int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
-                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, alpha);
+                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, 1.0f);
             }
-        });
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            apply.run();
+        } else {
+            mainHandler.post(apply);
+        }
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);
@@ -5226,11 +5256,22 @@ public class NativeBrowserPlugin extends Plugin {
     @Override
     protected void handleOnResume() {
         super.handleOnResume();
+        registerActivityDockHost();
         FloatingPipService.setAppVisibleStatic(true);
     }
 
     @Override
     protected void handleOnDestroy() {
+        try {
+            Activity activity = getActivity();
+            if (activity != null) {
+                View content = activity.findViewById(android.R.id.content);
+                if (content instanceof ViewGroup) {
+                    FloatingPipService.clearDockHostStatic((ViewGroup) content);
+                }
+            }
+        } catch (Exception ignored) {
+        }
         final WebViewStreamRelay relayToDestroy;
         synchronized (pluginRelayLock) {
             relayToDestroy = pluginStreamRelay;

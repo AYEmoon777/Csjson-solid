@@ -141,6 +141,7 @@ import {
   updateNativeFloatingPipBounds,
   type NativeDockRect,
 } from '../lib/nativeBrowser';
+import { applyNativeDockHoleCss } from '../lib/dockHole';
 import { loadSavedUpdateRepo } from '../lib/appUpdater';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
@@ -205,6 +206,7 @@ interface PlaybackPreviewPlayerProps {
   initialSeekSeconds?: number;
   forceFloating?: boolean;
   pinnedFloating?: boolean;
+  allowDockHole?: boolean;
   onFloatingChange?: (floating: boolean, source: 'user' | 'auto') => void;
   onInlineHeightChange?: (heightPx: number) => void;
   dockSyncKey?: string;
@@ -304,6 +306,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     initialSeekSeconds,
     forceFloating,
     pinnedFloating = false,
+    allowDockHole = false,
     onFloatingChange,
     onInlineHeightChange,
     dockSyncKey,
@@ -355,6 +358,9 @@ export const PlaybackPreviewPlayer = forwardRef<
   const [videoDims, setVideoDims] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [resizeIndicator, setResizeIndicator] = useState<string | null>(null);
   const [nativeOverlayPerm, setNativeOverlayPerm] = useState<boolean | null>(null);
+  const [inActivityDock, setInActivityDock] = useState(false);
+  const inActivityDockRef = useRef(false);
+  inActivityDockRef.current = inActivityDock;
   const [nativePosMs, setNativePosMs] = useState(0);
   const [nativeDurMs, setNativeDurMs] = useState(0);
   const [nativeSeeking, setNativeSeeking] = useState(false);
@@ -780,8 +786,18 @@ export const PlaybackPreviewPlayer = forwardRef<
   const canLaunchPhoneOverlay =
     !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
-  // When native ExoPlayer is docked on top of WebView, soften its alpha while controls/panels/scrubbing/seeking/2x boost
-  // are visible so React's controls shine through — keep alpha solid during dragging or app hide to prevent ghosting.
+  const inActivityHoleActive =
+    useSingleNativeEngine &&
+    allowDockHole &&
+    inActivityDock &&
+    !isPhoneOverlayActive &&
+    !errorMsg &&
+    !pendingMode;
+  const inActivityHoleActiveRef = useRef(false);
+  inActivityHoleActiveRef.current = inActivityHoleActive;
+
+  // Keep native ExoPlayer strictly opaque (alpha = 1) at ALL times — NEVER dim or lower video transparency!
+  // On Android APKs supporting in-Activity docking, WebView sits ABOVE the opaque native layer with a sharp punch-hole.
   const dockVisualStateRef = useRef<{ visible: boolean; alpha: number }>({ visible: true, alpha: 1 });
   dockVisualStateRef.current = {
     visible:
@@ -789,16 +805,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       !isPhoneOverlayActive &&
       !pendingMode &&
       status === 'ready' &&
-      (typeof document === 'undefined' || document.visibilityState === 'visible'),
-    alpha: isDraggingRef.current
-      ? 1
-      : controlsVisible || showSubtitlePanel
-        ? 0.58
-        : edgeScrubbing || Boolean(seekFeedback) || nativeBuffering
-          ? 0.72
-          : isSpeedBoost2x
-            ? 0.76
-            : 1,
+      (inActivityDock || typeof document === 'undefined' || document.visibilityState === 'visible'),
+    alpha: 1,
   };
 
   const ratioLabel = formatAspectRatioLabel(videoDims.w, videoDims.h);
@@ -834,7 +842,16 @@ export const PlaybackPreviewPlayer = forwardRef<
         alpha: 0,
       };
     }
-    const effectiveAlpha = isDraggingRef.current ? 1 : visState.alpha;
+    const radiusAttr = cardRef.current?.style.borderRadius
+      ? parseFloat(cardRef.current.style.borderRadius)
+      : NaN;
+    const radiusDp = isFullscreen
+      ? 0
+      : Number.isFinite(radiusAttr) && radiusAttr >= 0
+        ? Math.round(radiusAttr)
+        : isFloating
+          ? 14
+          : 0;
     return {
       x: Math.round(visLeft),
       y: Math.round(visTop),
@@ -842,29 +859,42 @@ export const PlaybackPreviewPlayer = forwardRef<
       height: Math.round(visH),
       fullHeight: Math.round(fullH),
       offsetY: isFullscreen ? 0 : Math.round(r.top - visTop),
-      radiusDp: 0,
+      radiusDp,
       visible: visState.visible,
-      alpha: visState.visible ? effectiveAlpha : 0,
+      alpha: visState.visible ? 1 : 0,
     };
   }, [isFloating, isFullscreen]);
 
-  // Push native ExoPlayer bounds directly (deduped by geometry key) to avoid extra rAF lag behind WebView CSS transforms
+  // Push native ExoPlayer bounds & WebView punch-hole synchronously (same frame, alpha strictly 1.0)
   const flushNativeBoundsMath = useCallback(
     (rect: NativeDockRect) => {
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
+        applyNativeDockHoleCss(null);
         return;
       }
       const visState = dockVisualStateRef.current;
-      const appVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+      const appVisible =
+        inActivityDockRef.current ||
+        typeof document === 'undefined' ||
+        document.visibilityState === 'visible';
       const effectiveVisible = appVisible && rect.visible && visState.visible;
-      const effectiveAlpha = isDraggingRef.current ? 1 : (rect.alpha ?? visState.alpha);
       const mergedRect: NativeDockRect = {
         ...rect,
         visible: effectiveVisible,
-        alpha: effectiveVisible ? effectiveAlpha : 0,
+        alpha: effectiveVisible ? 1 : 0,
       };
-      const alphaKey = Math.round((mergedRect.alpha ?? 1) * 100);
-      const key = `${mergedRect.x},${mergedRect.y},${mergedRect.width},${mergedRect.height},${mergedRect.fullHeight},${mergedRect.offsetY},${mergedRect.radiusDp ?? 0},${mergedRect.visible ? 1 : 0},${alphaKey}`;
+      if (inActivityHoleActiveRef.current && effectiveVisible && mergedRect.width > 4 && mergedRect.height > 4) {
+        applyNativeDockHoleCss({
+          x: mergedRect.x,
+          y: mergedRect.y,
+          width: mergedRect.width,
+          height: mergedRect.height,
+          radius: mergedRect.radiusDp ?? 0,
+        });
+      } else {
+        applyNativeDockHoleCss(null);
+      }
+      const key = `${mergedRect.x},${mergedRect.y},${mergedRect.width},${mergedRect.height},${mergedRect.fullHeight},${mergedRect.offsetY},${mergedRect.radiusDp ?? 0},${mergedRect.visible ? 1 : 0}`;
       if (key === lastSentDockKeyRef.current) return;
       lastSentDockKeyRef.current = key;
       updateNativeFloatingPipBounds(mergedRect);
@@ -875,11 +905,22 @@ export const PlaybackPreviewPlayer = forwardRef<
   const pushDockedBoundsNow = useCallback(
     (force = false) => {
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
+        applyNativeDockHoleCss(null);
         return;
       }
       const rect = computeDockRect();
-      const alphaKey = Math.round((rect.alpha ?? 1) * 100);
-      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${rect.visible ? 1 : 0},${alphaKey}`;
+      if (inActivityHoleActiveRef.current && rect.visible && rect.width > 4 && rect.height > 4) {
+        applyNativeDockHoleCss({
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+          radius: rect.radiusDp ?? 0,
+        });
+      } else {
+        applyNativeDockHoleCss(null);
+      }
+      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${rect.radiusDp ?? 0},${rect.visible ? 1 : 0}`;
       if (!force && key === lastSentDockKeyRef.current) return;
       lastSentDockKeyRef.current = key;
       updateNativeFloatingPipBounds(rect);
@@ -1950,6 +1991,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       if (!cancelled) {
         const granted = Boolean(st.canDrawOverlays);
         setNativeOverlayPerm(granted);
+        setInActivityDock(Boolean(st.inActivityDock));
         if (granted && pendingAutoExoAfterPermRef.current) {
           pendingAutoExoAfterPermRef.current = false;
           setOverlayHint(null);
@@ -2028,6 +2070,9 @@ export const PlaybackPreviewPlayer = forwardRef<
       // back into top-docked mode when the user re-enters the app!
       const preBootStatus = await getNativeOverlayStatus().catch(() => null);
       if (cancelled) return;
+      if (typeof preBootStatus?.inActivityDock === 'boolean') {
+        setInActivityDock(preBootStatus.inActivityDock);
+      }
       if (
         preBootStatus?.running &&
         preBootStatus.mode === 'overlay' &&
@@ -2306,17 +2351,22 @@ export const PlaybackPreviewPlayer = forwardRef<
       window.clearInterval(timer);
       nativeDockedStartedRef.current = false;
       isPhoneOverlayActiveRef.current = false;
+      applyNativeDockHoleCss(null);
       void stopNativeFloatingPip();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, effectiveUseProxy]);
 
-  // Keep docked native ExoPlayer alpha & visibility synced immediately when controls/scrub/seek/buffering state changes
+  // Keep docked native ExoPlayer bounds & punch-hole synced (alpha strictly 1.0)
   useEffect(() => {
+    if (!inActivityHoleActive) {
+      applyNativeDockHoleCss(null);
+    }
     if (!useSingleNativeEngine || isPhoneOverlayActive) return;
     pushDockedBoundsNow(true);
   }, [
     useSingleNativeEngine,
+    inActivityHoleActive,
     isPhoneOverlayActive,
     controlsVisible,
     showSubtitlePanel,
@@ -2335,8 +2385,12 @@ export const PlaybackPreviewPlayer = forwardRef<
     if (!useSingleNativeEngine || isPhoneOverlayActive) return;
     scheduleDockedBoundsSync();
     const hideDockedOnBackground = () => {
+      // When mounted inside MainActivity's own window, Android scales/moves the video 1:1 with the app card!
+      // Only force-hide when running on legacy detached TYPE_APPLICATION_OVERLAY.
+      if (inActivityDockRef.current) return;
       if (!nativeDockedStartedRef.current || isPhoneOverlayActiveRef.current) return;
       lastSentDockKeyRef.current = 'hidden-bg';
+      applyNativeDockHoleCss(null);
       updateNativeFloatingPipBounds({
         x: 0,
         y: 0,
@@ -2354,7 +2408,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         hideDockedOnBackground();
       } else {
         lastSentDockKeyRef.current = '';
-        syncDockedBoundsBurst(360);
+        syncDockedBoundsBurst(260);
       }
     };
     const onScrollOrResize = () => scheduleDockedBoundsSync();
@@ -5953,6 +6007,20 @@ export const PlaybackPreviewPlayer = forwardRef<
             const shiftY = fsDrag.dy * 0.82;
             wrap.style.willChange = 'transform';
             wrap.style.transform = `translate3d(0, ${shiftY.toFixed(1)}px, 0)`;
+            if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+              const liveRect = wrap.getBoundingClientRect();
+              flushNativeBoundsMath({
+                x: Math.round(liveRect.left),
+                y: Math.round(liveRect.top),
+                width: Math.round(liveRect.width),
+                height: Math.round(liveRect.height),
+                fullHeight: Math.round(liveRect.height),
+                offsetY: 0,
+                radiusDp: 0,
+                visible: liveRect.width > 4 && liveRect.height > 4,
+                alpha: 1,
+              });
+            }
           }
           if (ytModeRef.current) {
             const pExit = clamp01(1 - fsDrag.dy / 560);
@@ -6020,6 +6088,9 @@ export const PlaybackPreviewPlayer = forwardRef<
             if (wrap) {
               wrap.style.transition = 'transform 200ms cubic-bezier(0.16, 1, 0.3, 1)';
               wrap.style.transform = 'translate3d(0, 0, 0)';
+              if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+                syncDockedBoundsBurst(260);
+              }
               window.setTimeout(() => {
                 if (videoWrapRef.current) {
                   videoWrapRef.current.style.transition = '';
@@ -6028,6 +6099,9 @@ export const PlaybackPreviewPlayer = forwardRef<
                 }
                 if (cardRef.current) {
                   cardRef.current.style.backgroundColor = '';
+                }
+                if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
+                  pushDockedBoundsNow(true);
                 }
               }, 210);
             } else if (cardRef.current) {
@@ -6392,15 +6466,21 @@ export const PlaybackPreviewPlayer = forwardRef<
         className={
           isFullscreen
             ? `fixed inset-0 z-[90] h-full w-full ${
-                youtubeMode ? 'bg-transparent' : 'bg-black'
+                youtubeMode || (inActivityHoleActive && status === 'ready') ? 'bg-transparent' : 'bg-black'
               } text-white flex flex-col overflow-hidden focus:outline-none border-0 touch-none`
             : youtubeMode
-              ? `fixed top-0 left-0 z-50 bg-black text-white overflow-hidden border-0 focus:outline-none touch-none ${
+              ? `fixed top-0 left-0 z-50 ${
+                  inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
+                } text-white overflow-hidden border-0 focus:outline-none touch-none ${
                   isFloating ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
                 } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
-                ? 'fixed z-50 rounded-xl border-0 bg-black text-white overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.45)] focus:outline-none touch-none'
-                : 'rounded-xl border-0 bg-black text-white overflow-hidden focus:outline-none'
+                ? `fixed z-50 rounded-xl border-0 ${
+                    inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
+                  } text-white overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.45)] focus:outline-none touch-none`
+                : `rounded-xl border-0 ${
+                    inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
+                  } text-white overflow-hidden focus:outline-none`
         }
       >
 
@@ -6634,12 +6714,18 @@ export const PlaybackPreviewPlayer = forwardRef<
               }}
               className={
                 isFullscreen
-                  ? 'relative bg-black shrink-0 overflow-hidden touch-none select-none [-webkit-touch-callout:none]'
+                  ? `relative ${
+                      inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
+                    } shrink-0 overflow-hidden touch-none select-none [-webkit-touch-callout:none]`
                   : youtubeMode
-                    ? `relative w-full h-full bg-black overflow-hidden select-none [-webkit-touch-callout:none] touch-none ${
+                    ? `relative w-full h-full ${
+                        inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
+                      } overflow-hidden select-none [-webkit-touch-callout:none] touch-none ${
                         isFloating ? 'cursor-grab active:cursor-grabbing' : ''
                       }`
-                    : `relative w-full aspect-video bg-black overflow-hidden select-none touch-none ${
+                    : `relative w-full aspect-video ${
+                        inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
+                      } overflow-hidden select-none touch-none ${
                         isFloating ? 'cursor-grab active:cursor-grabbing' : ''
                       }`
               }
@@ -6662,7 +6748,9 @@ export const PlaybackPreviewPlayer = forwardRef<
             ) : (
               <div
                 data-testid="native-dock-slot"
-                className="relative w-full h-full bg-slate-950 overflow-hidden flex items-center justify-center"
+                className={`relative w-full h-full ${
+                  inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-slate-950'
+                } overflow-hidden flex items-center justify-center`}
               >
                 {status === 'loading' && !isPhoneOverlayActive && (
                   <>

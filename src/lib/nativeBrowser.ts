@@ -222,6 +222,7 @@ interface NativeBrowserPluginInterface {
     firstFrameRendered?: boolean;
     warmingUp?: boolean;
     allowDockMode?: boolean;
+    inActivityDock?: boolean;
     launchSeq?: number;
     revealed?: boolean;
     mode?: 'docked' | 'overlay';
@@ -1714,6 +1715,7 @@ export interface NativeOverlayStatus {
   firstFrameRendered?: boolean;
   warmingUp?: boolean;
   allowDockMode?: boolean;
+  inActivityDock?: boolean;
   launchSeq?: number;
   revealed?: boolean;
   mode?: 'docked' | 'overlay';
@@ -1881,6 +1883,7 @@ export async function getNativeOverlayStatus(): Promise<NativeOverlayStatus> {
         : {}),
       ...(typeof res?.warmingUp === 'boolean' ? { warmingUp: res.warmingUp } : {}),
       ...(typeof res?.allowDockMode === 'boolean' ? { allowDockMode: res.allowDockMode } : {}),
+      ...(typeof res?.inActivityDock === 'boolean' ? { inActivityDock: res.inActivityDock } : {}),
       ...(typeof res?.launchSeq === 'number' && Number.isFinite(res.launchSeq)
         ? { launchSeq: Math.max(0, Math.round(res.launchSeq)) }
         : {}),

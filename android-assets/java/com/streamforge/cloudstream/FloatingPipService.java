@@ -49,10 +49,13 @@ import android.view.ScaleGestureDetector;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.webkit.CookieManager;
+import android.webkit.WebView;
+import java.lang.ref.WeakReference;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -265,6 +268,100 @@ public class FloatingPipService extends Service {
     private static volatile float sSubtitleMeasuredRtf = 0f;
     private static volatile float sSubtitleKaraokeProgress = 0f;
     private static final ConcurrentHashMap<String, PiecewisePtsSeekMap> sPtsSeekMapCache = new ConcurrentHashMap<>();
+    private static WeakReference<ViewGroup> sDockHostRef = null;
+    private static WeakReference<WebView> sDockWebViewRef = null;
+    private static volatile boolean sWebViewBgMadeTransparent = false;
+
+    public static void setDockHostStatic(final ViewGroup host, final WebView webView) {
+        sDockHostRef = host != null ? new WeakReference<>(host) : null;
+        sDockWebViewRef = webView != null ? new WeakReference<>(webView) : null;
+        final FloatingPipService inst = sInstance;
+        if (inst != null && sRunning) {
+            Runnable r = new Runnable() {
+                @Override
+                public void run() {
+                    inst.ensureCorrectParentForCurrentMode();
+                    if (inst.isDockedMode && inst.mountedInActivity) {
+                        inst.applyDockedBounds(
+                                inst.dockX, inst.dockY, inst.dockW, inst.dockH,
+                                inst.dockFullH, inst.dockOffsetY, inst.dockRadiusDp,
+                                inst.dockVisible, 1f
+                        );
+                    }
+                }
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                r.run();
+            } else {
+                inst.mainHandler.post(r);
+            }
+        }
+    }
+
+    public static void clearDockHostStatic(ViewGroup host) {
+        ViewGroup cur = sDockHostRef != null ? sDockHostRef.get() : null;
+        if (cur != null && cur != host) {
+            return;
+        }
+        final FloatingPipService inst = sInstance;
+        if (inst != null && inst.mountedInActivity) {
+            Runnable detach = new Runnable() {
+                @Override
+                public void run() {
+                    inst.detachFromActivityHostAndRestoreWebView();
+                }
+            };
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                detach.run();
+            } else {
+                inst.mainHandler.post(detach);
+            }
+        }
+        restoreDockWebViewBgStatic();
+        sDockHostRef = null;
+        sDockWebViewRef = null;
+    }
+
+    public static boolean isInActivityDockAvailable() {
+        ViewGroup host = sDockHostRef != null ? sDockHostRef.get() : null;
+        return host != null;
+    }
+
+    public static boolean isMountedInActivityHost() {
+        FloatingPipService inst = sInstance;
+        return inst != null && sRunning && inst.mountedInActivity;
+    }
+
+    private static ViewGroup getLiveDockHost() {
+        return sDockHostRef != null ? sDockHostRef.get() : null;
+    }
+
+    private static void setDockWebViewTransparentStatic(boolean transparent) {
+        final WebView wv = sDockWebViewRef != null ? sDockWebViewRef.get() : null;
+        if (wv == null) return;
+        if (transparent) {
+            if (!sWebViewBgMadeTransparent) {
+                sWebViewBgMadeTransparent = true;
+                try {
+                    wv.setBackgroundColor(Color.TRANSPARENT);
+                } catch (Exception ignored) {
+                }
+            }
+        } else {
+            restoreDockWebViewBgStatic();
+        }
+    }
+
+    private static void restoreDockWebViewBgStatic() {
+        if (!sWebViewBgMadeTransparent) return;
+        sWebViewBgMadeTransparent = false;
+        final WebView wv = sDockWebViewRef != null ? sDockWebViewRef.get() : null;
+        if (wv == null) return;
+        try {
+            wv.setBackgroundColor(Color.WHITE);
+        } catch (Exception ignored) {
+        }
+    }
 
     public static synchronized long prepareForLaunchStatic(String url, boolean warmup, boolean allowDock) {
         long nextSeq = ++sLaunchSeq;
@@ -713,10 +810,14 @@ public class FloatingPipService extends Service {
     ) {
         final FloatingPipService inst = sInstance;
         if (inst == null || !sRunning) return false;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, 1f);
+            return true;
+        }
         inst.mainHandler.post(new Runnable() {
             @Override
             public void run() {
-                inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, alpha);
+                inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, 1f);
             }
         });
         return true;
@@ -1047,6 +1148,10 @@ public class FloatingPipService extends Service {
     private int lastWmW = Integer.MIN_VALUE;
     private int lastWmH = Integer.MIN_VALUE;
     private int lastWmFlags = Integer.MIN_VALUE;
+    private boolean mountedInActivity = false;
+    private int lastHostW = Integer.MIN_VALUE;
+    private int lastHostH = Integer.MIN_VALUE;
+    private int lastHostRadiusDp = -1;
 
     // Saved screen-top overlay position/size so re-detaching returns seamlessly
     private boolean hasSavedOverlayRect = false;
@@ -1662,12 +1767,20 @@ public class FloatingPipService extends Service {
                     return;
                 }
                 float t = (Float) animation.getAnimatedValue();
-                wmParams.x = Math.round(startX + (endX - startX) * t);
-                wmParams.y = Math.round(startY + (endY - startY) * t);
-                wmParams.width = Math.max(1, Math.round(startW + (endW - startW) * t));
-                wmParams.height = Math.max(1, Math.round(startH + (endH - startH) * t));
-                currentWidthPx = wmParams.width;
-                safeUpdateLayout();
+                int mx = Math.round(startX + (endX - startX) * t);
+                int my = Math.round(startY + (endY - startY) * t);
+                int mw = Math.max(1, Math.round(startW + (endW - startW) * t));
+                int mh = Math.max(1, Math.round(startH + (endH - startH) * t));
+                currentWidthPx = mw;
+                if (mountedInActivity) {
+                    applyHostFrame(mx, my, mw, mh, dockRadiusDp);
+                } else {
+                    wmParams.x = mx;
+                    wmParams.y = my;
+                    wmParams.width = mw;
+                    wmParams.height = mh;
+                    safeUpdateLayout();
+                }
             }
         });
         morphAnimator.addListener(new AnimatorListenerAdapter() {
@@ -1702,9 +1815,138 @@ public class FloatingPipService extends Service {
         }
     }
 
+    private void rebindTextureViewAfterReparent() {
+        if (exoPlayer == null || textureView == null) return;
+        try {
+            exoPlayer.clearVideoTextureView(textureView);
+            exoPlayer.setVideoTextureView(textureView);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void detachFromActivityHostAndRestoreWebView() {
+        if (rootView != null && mountedInActivity) {
+            ViewParent p = rootView.getParent();
+            if (p instanceof ViewGroup) {
+                try {
+                    ((ViewGroup) p).removeView(rootView);
+                } catch (Exception ignored) {
+                }
+            }
+            mountedInActivity = false;
+            lastHostW = Integer.MIN_VALUE;
+            lastHostH = Integer.MIN_VALUE;
+            lastHostRadiusDp = -1;
+        }
+        setDockWebViewTransparentStatic(false);
+    }
+
+    private void ensureCorrectParentForCurrentMode() {
+        if (rootView == null || wmParams == null || windowManager == null) return;
+        boolean wantActivityHost = isDockedMode && !isWarmingUp && allowDockMode && getLiveDockHost() != null;
+        if (wantActivityHost) {
+            ViewGroup host = getLiveDockHost();
+            if (host == null) return;
+            ViewParent curParent = rootView.getParent();
+            if (mountedInActivity && curParent == host) {
+                setDockWebViewTransparentStatic(true);
+                return;
+            }
+            if (!mountedInActivity) {
+                try {
+                    windowManager.removeView(rootView);
+                } catch (Exception ignored) {
+                }
+            } else if (curParent instanceof ViewGroup) {
+                try {
+                    ((ViewGroup) curParent).removeView(rootView);
+                } catch (Exception ignored) {
+                }
+            }
+            lastWmX = Integer.MIN_VALUE;
+            lastWmY = Integer.MIN_VALUE;
+            lastWmW = Integer.MIN_VALUE;
+            lastWmH = Integer.MIN_VALUE;
+            lastWmFlags = Integer.MIN_VALUE;
+            lastHostW = Integer.MIN_VALUE;
+            lastHostH = Integer.MIN_VALUE;
+            lastHostRadiusDp = -1;
+            int w = Math.max(1, dockW > 4 ? dockW : 1);
+            int h = Math.max(1, dockH > 4 ? dockH : 1);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(w, h, Gravity.TOP | Gravity.START);
+            try {
+                // Index 0 places the opaque ExoPlayer frame strictly BELOW BridgeWebView inside the SAME Activity window
+                host.addView(rootView, 0, lp);
+                mountedInActivity = true;
+                rootView.setClickable(false);
+                rootView.setFocusable(false);
+                rootView.setAlpha(1f);
+                rootView.setTranslationX(dockX);
+                rootView.setTranslationY(dockY);
+                lastHostW = w;
+                lastHostH = h;
+                setDockWebViewTransparentStatic(true);
+                rebindTextureViewAfterReparent();
+            } catch (Exception ignored) {
+                mountedInActivity = false;
+                setDockWebViewTransparentStatic(false);
+            }
+        } else {
+            if (mountedInActivity) {
+                detachFromActivityHostAndRestoreWebView();
+                try {
+                    rootView.setTranslationX(0f);
+                    rootView.setTranslationY(0f);
+                    rootView.setAlpha(1f);
+                    windowManager.addView(rootView, wmParams);
+                    lastWmX = wmParams.x;
+                    lastWmY = wmParams.y;
+                    lastWmW = wmParams.width;
+                    lastWmH = wmParams.height;
+                    lastWmFlags = wmParams.flags;
+                    rebindTextureViewAfterReparent();
+                } catch (Exception ignored) {
+                }
+            } else {
+                setDockWebViewTransparentStatic(false);
+            }
+        }
+    }
+
+    private void applyHostFrame(int x, int y, int width, int height, int radiusDp) {
+        if (rootView == null || !mountedInActivity) return;
+        int w = Math.max(1, width);
+        int h = Math.max(1, height);
+        if (w != lastHostW || h != lastHostH) {
+            ViewGroup.LayoutParams lp = rootView.getLayoutParams();
+            if (lp instanceof FrameLayout.LayoutParams) {
+                lp.width = w;
+                lp.height = h;
+                rootView.setLayoutParams(lp);
+            } else {
+                rootView.setLayoutParams(new FrameLayout.LayoutParams(w, h, Gravity.TOP | Gravity.START));
+            }
+            lastHostW = w;
+            lastHostH = h;
+        }
+        if (Math.abs(rootView.getTranslationX() - x) > 0.1f) {
+            rootView.setTranslationX(x);
+        }
+        if (Math.abs(rootView.getTranslationY() - y) > 0.1f) {
+            rootView.setTranslationY(y);
+        }
+        int targetRadius = Math.max(0, radiusDp);
+        if (lastHostRadiusDp != targetRadius) {
+            rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, targetRadius));
+            lastHostRadiusDp = targetRadius;
+            lastAppliedRadiusDp = targetRadius;
+        }
+    }
+
     private void applyVisualChromeForCurrentMode(boolean docked) {
         if (rootView == null || wmParams == null) return;
         if (isWarmingUp) {
+            ensureCorrectParentForCurrentMode();
             wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             rootView.setAlpha(0f);
             rootView.setVisibility(View.GONE);
@@ -1717,15 +1959,19 @@ public class FloatingPipService extends Service {
             if (loadingSpinner != null) loadingSpinner.setVisibility(View.GONE);
             if (errorView != null) errorView.setVisibility(View.GONE);
             mainHandler.removeCallbacks(hideHudRunnable);
-            safeUpdateLayout();
+            if (!mountedInActivity) {
+                safeUpdateLayout();
+            }
             return;
         }
         if (docked) {
+            ensureCorrectParentForCurrentMode();
             wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             int targetRadius = Math.max(0, dockRadiusDp);
             if (lastAppliedRadiusDp != targetRadius) {
                 rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, targetRadius));
                 lastAppliedRadiusDp = targetRadius;
+                lastHostRadiusDp = targetRadius;
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 rootView.setElevation(0f);
@@ -1746,9 +1992,12 @@ public class FloatingPipService extends Service {
                 errorView.setVisibility(View.GONE);
             }
             mainHandler.removeCallbacks(hideHudRunnable);
+            rootView.setAlpha(1f);
         } else {
+            ensureCorrectParentForCurrentMode();
             wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             lastAppliedRadiusDp = -1;
+            lastHostRadiusDp = -1;
             rootView.setBackground(roundedBg(Color.BLACK, Color.parseColor("#40FFFFFF"), 14));
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 rootView.setElevation(dp(14));
@@ -1766,7 +2015,9 @@ public class FloatingPipService extends Service {
             }
         }
         updateSubtitleTypography();
-        safeUpdateLayout();
+        if (!mountedInActivity) {
+            safeUpdateLayout();
+        }
     }
 
     private void resetTextureFill() {
@@ -1776,6 +2027,7 @@ public class FloatingPipService extends Service {
             lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
             textureView.setLayoutParams(lp);
         }
+        lastAppliedTexH = -1;
         if (textureView.getTranslationY() != 0f) {
             textureView.setTranslationY(0f);
         }
@@ -1785,7 +2037,7 @@ public class FloatingPipService extends Service {
             int x, int y, int width, int height,
             int fullHeight, int offsetY, int radiusDp, boolean visible
     ) {
-        applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, dockAlpha);
+        applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, 1f);
     }
 
     private void applyDockedBounds(
@@ -1800,13 +2052,48 @@ public class FloatingPipService extends Service {
         dockOffsetY = offsetY;
         dockRadiusDp = Math.max(0, radiusDp);
         dockVisible = visible;
-        float clampedAlpha = Float.isNaN(alpha) ? 1f : Math.max(0f, Math.min(1f, alpha));
-        dockAlpha = clampedAlpha;
+        // Strictly keep docked video opacity at 1.0f — NEVER dim or lower video transparency
+        dockAlpha = 1f;
 
         if (!isDockedMode || !allowDockMode || rootView == null || wmParams == null) return;
         if (morphAnimator != null && morphAnimator.isRunning()) return;
 
-        boolean showNow = visible && isAppVisible && width > 4 && height > 4 && clampedAlpha > 0.01f;
+        ensureCorrectParentForCurrentMode();
+
+        if (mountedInActivity) {
+            boolean showNow = visible && width > 4 && height > 4;
+            if (!showNow) {
+                if (rootView.getVisibility() != View.GONE) {
+                    rootView.setVisibility(View.GONE);
+                }
+                return;
+            }
+            if (rootView.getAlpha() != 1f) {
+                rootView.setAlpha(1f);
+            }
+            if (rootView.getVisibility() != View.VISIBLE) {
+                rootView.setVisibility(View.VISIBLE);
+            }
+            if (textureView != null) {
+                int targetTexH = Math.max(height, dockFullH);
+                if (lastAppliedTexH != targetTexH) {
+                    ViewGroup.LayoutParams lp = textureView.getLayoutParams();
+                    if (lp != null && lp.height != targetTexH) {
+                        lp.height = targetTexH;
+                        textureView.setLayoutParams(lp);
+                    }
+                    lastAppliedTexH = targetTexH;
+                }
+                if (Math.abs(textureView.getTranslationY() - offsetY) > 0.5f) {
+                    textureView.setTranslationY(offsetY);
+                }
+            }
+            currentWidthPx = width;
+            applyHostFrame(x, y, width, height, dockRadiusDp);
+            return;
+        }
+
+        boolean showNow = visible && isAppVisible && width > 4 && height > 4;
         if (!showNow) {
             rootView.setAlpha(0f);
             if (rootView.getVisibility() != View.GONE) {
@@ -1820,8 +2107,8 @@ public class FloatingPipService extends Service {
             return;
         }
 
-        if (Math.abs(rootView.getAlpha() - clampedAlpha) > 0.01f) {
-            rootView.setAlpha(clampedAlpha);
+        if (rootView.getAlpha() != 1f) {
+            rootView.setAlpha(1f);
         }
         if (rootView.getVisibility() != View.VISIBLE) {
             rootView.setVisibility(View.VISIBLE);
@@ -1879,6 +2166,21 @@ public class FloatingPipService extends Service {
             dismissAndStop();
             return;
         }
+        if (mountedInActivity) {
+            // Mounted inside MainActivity's own window — Android launcher scales/moves it 1:1 with the app card!
+            // Keep alpha strictly 1.0f and visibility intact; only shed duplicate look-ahead cache in background.
+            if (!visible) {
+                clearProxyResponseCache();
+                syncShadowLookAheadState(false);
+            } else {
+                ensureCorrectParentForCurrentMode();
+                applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible, 1f);
+                if (sSubtitleEnabled && sSubtitleSyncEnabled) {
+                    syncShadowLookAheadState(false);
+                }
+            }
+            return;
+        }
         if (!visible) {
             // Cancel any in-flight morph/size animation first so it cannot restore a stale mid-screen window!
             cancelMorphAnimator();
@@ -1896,7 +2198,7 @@ public class FloatingPipService extends Service {
             syncShadowLookAheadState(false);
         } else {
             cancelMorphAnimator();
-            applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
+            applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible, 1f);
             if (sSubtitleEnabled && sSubtitleSyncEnabled) {
                 syncShadowLookAheadState(false);
             }
@@ -4477,9 +4779,29 @@ public class FloatingPipService extends Service {
         updatePlayPauseButton();
         updateRatioLabel();
 
-        windowManager.addView(rootView, wmParams);
-        if (!isDockedMode) {
-            scheduleHudAutoHide();
+        ViewGroup dockHost = (isDockedMode && !isWarmingUp && allowDockMode) ? getLiveDockHost() : null;
+        if (dockHost != null) {
+            int initHostW = Math.max(1, hasValidDockRect ? dockW : 1);
+            int initHostH = Math.max(1, hasValidDockRect ? dockH : 1);
+            FrameLayout.LayoutParams hostLp = new FrameLayout.LayoutParams(
+                    initHostW, initHostH, Gravity.TOP | Gravity.START);
+            dockHost.addView(rootView, 0, hostLp);
+            mountedInActivity = true;
+            rootView.setClickable(false);
+            rootView.setFocusable(false);
+            rootView.setAlpha(1f);
+            rootView.setTranslationX(hasValidDockRect ? dockX : 0);
+            rootView.setTranslationY(hasValidDockRect ? dockY : 0);
+            rootView.setVisibility(hasValidDockRect ? View.VISIBLE : View.GONE);
+            lastHostW = initHostW;
+            lastHostH = initHostH;
+            lastHostRadiusDp = Math.max(0, dockRadiusDp);
+            setDockWebViewTransparentStatic(true);
+        } else {
+            windowManager.addView(rootView, wmParams);
+            if (!isDockedMode) {
+                scheduleHudAutoHide();
+            }
         }
     }
 
@@ -6559,11 +6881,17 @@ public class FloatingPipService extends Service {
     }
 
     private void removeOverlayView() {
-        if (rootView != null && windowManager != null) {
-            try {
-                windowManager.removeView(rootView);
-            } catch (Exception ignored) {
+        if (rootView != null) {
+            if (mountedInActivity) {
+                detachFromActivityHostAndRestoreWebView();
+            } else if (windowManager != null) {
+                try {
+                    windowManager.removeView(rootView);
+                } catch (Exception ignored) {
+                }
             }
+        } else {
+            setDockWebViewTransparentStatic(false);
         }
         rootView = null;
     }

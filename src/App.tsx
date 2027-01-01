@@ -2627,7 +2627,12 @@ export default function App() {
   );
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+    <div id="sf-app-root" className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      <div
+        aria-hidden="true"
+        data-sf-hole-target="true"
+        className="fixed inset-0 -z-10 bg-slate-50 pointer-events-none"
+      />
       <input
         ref={restoreInputRef}
         type="file"
@@ -2677,6 +2682,7 @@ export default function App() {
           ref={cinemaBackdropRef}
           aria-hidden="true"
           data-testid="yt-cinema-backdrop"
+          data-sf-hole-target="true"
           style={{ opacity: 0, willChange: 'opacity' }}
           className="fixed inset-0 z-[35] bg-black pointer-events-none"
         />
@@ -2715,16 +2721,18 @@ export default function App() {
             </div>
           )}
 
-        <RepoSwitcherBar
-          workspaces={workspaces}
-          activeWorkspaceId={activeWorkspace.id}
-          onSelectWorkspace={handleSelectWorkspace}
-          onCreateWorkspace={handleCreateWorkspace}
-          onUpdateWorkspace={handleUpdateWorkspace}
-          onDeleteWorkspace={handleDeleteWorkspace}
-          onImportRepoFile={(file) => void handlePickBackupFile(file)}
-          isImportingRepo={isRestoringBackup}
-        />
+        <div data-sf-hole-target="true">
+          <RepoSwitcherBar
+            workspaces={workspaces}
+            activeWorkspaceId={activeWorkspace.id}
+            onSelectWorkspace={handleSelectWorkspace}
+            onCreateWorkspace={handleCreateWorkspace}
+            onUpdateWorkspace={handleUpdateWorkspace}
+            onDeleteWorkspace={handleDeleteWorkspace}
+            onImportRepoFile={(file) => void handlePickBackupFile(file)}
+            isImportingRepo={isRestoringBackup}
+          />
+        </div>
 
         {historyPlayerState && (() => {
           const activeHistoryId =
@@ -2781,6 +2789,7 @@ export default function App() {
                 initialSeekSeconds={historyPlayerState.initialSeekSeconds}
                 forceFloating={isAwayOrPinnedFloat}
                 pinnedFloating={Boolean(historyPlayerState.pinnedFloating)}
+                allowDockHole={true}
                 youtubeMode={isYoutubeMode}
                 youtubeMinimized={Boolean(historyPlayerState.youtubeMinimized)}
                 youtubeTopOffset={topBarBottom}
@@ -2994,7 +3003,11 @@ export default function App() {
         })()}
 
         {/* Keep ExtractorWorkbench mounted continuously so search inputs, results, caches, and scroll state never reset on tab switches */}
-        <div className={activeTab === 'extractor' ? '' : 'hidden'} aria-hidden={activeTab !== 'extractor'}>
+        <div
+          data-sf-hole-target="true"
+          className={activeTab === 'extractor' ? '' : 'hidden'}
+          aria-hidden={activeTab !== 'extractor'}
+        >
           <ExtractorWorkbench
             sites={sites}
             selectedSiteId={selectedSiteId}
@@ -3061,6 +3074,7 @@ export default function App() {
             <div
               ref={companionPanelRef}
               data-testid="yt-companion-history-panel"
+              data-sf-hole-target="true"
               style={{
                 top: `${companionTopPx}px`,
                 transformOrigin: 'top center',
@@ -3187,46 +3201,51 @@ export default function App() {
         })()}
 
         {activeTab === 'memory' && (
-          <SiteMemoryView
-            records={siteMemoryRecords}
-            nonEmptyRepoCount={nonEmptyWorkspaces.length}
-            totalSiteCount={totalNonEmptySites}
-            isExportingBackup={isExportingBackup}
-            isRestoringBackup={isRestoringBackup}
-            onExportBackup={() => void handleExportFullBackup()}
-            onOpenRestore={handleOpenRestorePicker}
-            onApplyToWorkspace={handleApplyMemoryToWorkspace}
-            onRunAutoVerify={handleRunAutoVerifyFromMemory}
-            onDeleteRecord={handleDeleteMemoryRecord}
-            onRemoveFavoriteUrl={handleRemoveFavoriteCatalogUrl}
-            onRemoveCatalogKeywords={handleRemoveCatalogKeywords}
-            onGoToExtractor={() => handleSelectTab('extractor')}
-            globalProxyEnabled={proxyConfig.enabled}
-            unsyncedVerifiedCount={unsyncedVerifiedCount}
-            onSyncVerifiedSites={handleSyncVerifiedSites}
-          />
+          <div data-sf-hole-target="true">
+            <SiteMemoryView
+              records={siteMemoryRecords}
+              nonEmptyRepoCount={nonEmptyWorkspaces.length}
+              totalSiteCount={totalNonEmptySites}
+              isExportingBackup={isExportingBackup}
+              isRestoringBackup={isRestoringBackup}
+              onExportBackup={() => void handleExportFullBackup()}
+              onOpenRestore={handleOpenRestorePicker}
+              onApplyToWorkspace={handleApplyMemoryToWorkspace}
+              onRunAutoVerify={handleRunAutoVerifyFromMemory}
+              onDeleteRecord={handleDeleteMemoryRecord}
+              onRemoveFavoriteUrl={handleRemoveFavoriteCatalogUrl}
+              onRemoveCatalogKeywords={handleRemoveCatalogKeywords}
+              onGoToExtractor={() => handleSelectTab('extractor')}
+              globalProxyEnabled={proxyConfig.enabled}
+              unsyncedVerifiedCount={unsyncedVerifiedCount}
+              onSyncVerifiedSites={handleSyncVerifiedSites}
+            />
+          </div>
         )}
 
         {activeTab === 'repo' && (
-          <RepoStudio
-            config={config}
-            onChangeConfig={handleChangeConfig}
-            sites={sites}
-            repoJson={repoJson}
-            pluginsJson={pluginsJson}
-            sourcesJson={sourcesJson}
-            issues={validationIssues}
-            onExportZip={handleExportZip}
-            onImportRepoFile={(file) => void handlePickBackupFile(file)}
-            isImportingRepo={isRestoringBackup}
-            isExporting={isExporting}
-            onGoToAndroid={() => handleSelectTab('android')}
-            onNotify={(msg) => showNotice(msg, true)}
-          />
+          <div data-sf-hole-target="true">
+            <RepoStudio
+              config={config}
+              onChangeConfig={handleChangeConfig}
+              sites={sites}
+              repoJson={repoJson}
+              pluginsJson={pluginsJson}
+              sourcesJson={sourcesJson}
+              issues={validationIssues}
+              onExportZip={handleExportZip}
+              onImportRepoFile={(file) => void handlePickBackupFile(file)}
+              isImportingRepo={isRestoringBackup}
+              isExporting={isExporting}
+              onGoToAndroid={() => handleSelectTab('android')}
+              onNotify={(msg) => showNotice(msg, true)}
+            />
+          </div>
         )}
 
         {/* Keep mounted from startup so GitHub auth detection finishes before opening the tab */}
         <div
+          data-sf-hole-target="true"
           className={activeTab === 'android' ? undefined : 'hidden'}
           aria-hidden={activeTab !== 'android'}
         >
@@ -3389,7 +3408,7 @@ export default function App() {
         }}
       />
 
-      <footer className="border-t border-slate-200 bg-white">
+      <footer data-sf-hole-target="true" className="border-t border-slate-200 bg-white">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
           <span>云流源工坊 · 面向 CloudStream v3 的自动化视频源提取与仓库生成工具</span>
           <div className="flex items-center gap-4">
