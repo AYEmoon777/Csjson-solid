@@ -150,6 +150,7 @@ import {
   isWebViewUnsupportedContainer,
   probeLoopbackStreamContainer,
   shouldProactivelySniffStreamContainer,
+  shouldPromoteProbeToNativeExo,
   type StreamContainerType,
 } from '../lib/streamContainer';
 import {
@@ -780,17 +781,23 @@ export const PlaybackPreviewPlayer = forwardRef<
     !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
   // When native ExoPlayer is docked on top of WebView, soften its alpha while controls/panels/scrubbing/seeking/2x boost
-  // are visible so React's controls, scrub time bubble, +-10s feedback, x2 pill, and buffering badge shine crisply through.
+  // are visible so React's controls shine through — keep alpha solid during dragging or app hide to prevent ghosting.
   const dockVisualStateRef = useRef<{ visible: boolean; alpha: number }>({ visible: true, alpha: 1 });
   dockVisualStateRef.current = {
-    visible: !errorMsg && !isPhoneOverlayActive && !pendingMode && status === 'ready',
-    alpha:
-      controlsVisible || showSubtitlePanel
-        ? 0.42
+    visible:
+      !errorMsg &&
+      !isPhoneOverlayActive &&
+      !pendingMode &&
+      status === 'ready' &&
+      (typeof document === 'undefined' || document.visibilityState === 'visible'),
+    alpha: isDraggingRef.current
+      ? 1
+      : controlsVisible || showSubtitlePanel
+        ? 0.58
         : edgeScrubbing || Boolean(seekFeedback) || nativeBuffering
-          ? 0.68
+          ? 0.72
           : isSpeedBoost2x
-            ? 0.72
+            ? 0.76
             : 1,
   };
 
@@ -827,6 +834,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         alpha: 0,
       };
     }
+    const effectiveAlpha = isDraggingRef.current ? 1 : visState.alpha;
     return {
       x: Math.round(visLeft),
       y: Math.round(visTop),
@@ -836,35 +844,30 @@ export const PlaybackPreviewPlayer = forwardRef<
       offsetY: isFullscreen ? 0 : Math.round(r.top - visTop),
       radiusDp: 0,
       visible: visState.visible,
-      alpha: visState.visible ? visState.alpha : 0,
+      alpha: visState.visible ? effectiveAlpha : 0,
     };
   }, [isFloating, isFullscreen]);
 
-  // Coalesce native ExoPlayer bounds IPC to at most 1 call per animation frame (zero bridge flooding)
+  // Push native ExoPlayer bounds directly (deduped by geometry key) to avoid extra rAF lag behind WebView CSS transforms
   const flushNativeBoundsMath = useCallback(
     (rect: NativeDockRect) => {
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
         return;
       }
       const visState = dockVisualStateRef.current;
+      const appVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+      const effectiveVisible = appVisible && rect.visible && visState.visible;
+      const effectiveAlpha = isDraggingRef.current ? 1 : (rect.alpha ?? visState.alpha);
       const mergedRect: NativeDockRect = {
         ...rect,
-        visible: rect.visible && visState.visible,
-        alpha: rect.visible && visState.visible ? (rect.alpha ?? visState.alpha) : 0,
+        visible: effectiveVisible,
+        alpha: effectiveVisible ? effectiveAlpha : 0,
       };
-      pendingNativeRectRef.current = mergedRect;
-      if (nativeRectRafRef.current !== null) return;
-      nativeRectRafRef.current = window.requestAnimationFrame(() => {
-        nativeRectRafRef.current = null;
-        const r = pendingNativeRectRef.current;
-        pendingNativeRectRef.current = null;
-        if (!r || !nativeDockedStartedRef.current || isPhoneOverlayActiveRef.current) return;
-        const alphaKey = Math.round((r.alpha ?? 1) * 100);
-        const key = `${r.x},${r.y},${r.width},${r.height},${r.fullHeight},${r.offsetY},${r.visible ? 1 : 0},${alphaKey}`;
-        if (key === lastSentDockKeyRef.current) return;
-        lastSentDockKeyRef.current = key;
-        updateNativeFloatingPipBounds(r);
-      });
+      const alphaKey = Math.round((mergedRect.alpha ?? 1) * 100);
+      const key = `${mergedRect.x},${mergedRect.y},${mergedRect.width},${mergedRect.height},${mergedRect.fullHeight},${mergedRect.offsetY},${mergedRect.radiusDp ?? 0},${mergedRect.visible ? 1 : 0},${alphaKey}`;
+      if (key === lastSentDockKeyRef.current) return;
+      lastSentDockKeyRef.current = key;
+      updateNativeFloatingPipBounds(mergedRect);
     },
     [useSingleNativeEngine]
   );
@@ -2327,11 +2330,38 @@ export const PlaybackPreviewPlayer = forwardRef<
     pushDockedBoundsNow,
   ]);
 
-  // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize (skip ResizeObserver in youtubeMode to avoid feedback loops)
+  // Keep docked native ExoPlayer glued pixel-perfectly on scroll / resize AND immediately hide on Home/Recents
   useEffect(() => {
     if (!useSingleNativeEngine || isPhoneOverlayActive) return;
     scheduleDockedBoundsSync();
+    const hideDockedOnBackground = () => {
+      if (!nativeDockedStartedRef.current || isPhoneOverlayActiveRef.current) return;
+      lastSentDockKeyRef.current = 'hidden-bg';
+      updateNativeFloatingPipBounds({
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        fullHeight: 0,
+        offsetY: 0,
+        radiusDp: 0,
+        visible: false,
+        alpha: 0,
+      });
+    };
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState !== 'visible') {
+        hideDockedOnBackground();
+      } else {
+        lastSentDockKeyRef.current = '';
+        syncDockedBoundsBurst(360);
+      }
+    };
     const onScrollOrResize = () => scheduleDockedBoundsSync();
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('pagehide', hideDockedOnBackground);
+    window.addEventListener('blur', hideDockedOnBackground);
+    window.addEventListener('focus', onVisibilityOrFocus);
     window.addEventListener('resize', onScrollOrResize, { passive: true });
     window.addEventListener('orientationchange', onScrollOrResize, { passive: true });
     if (!youtubeMode) {
@@ -2345,6 +2375,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       ro.observe(videoWrapRef.current);
     }
     return () => {
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('pagehide', hideDockedOnBackground);
+      window.removeEventListener('blur', hideDockedOnBackground);
+      window.removeEventListener('focus', onVisibilityOrFocus);
       if (!youtubeMode) {
         window.removeEventListener('scroll', onScrollOrResize, { capture: true } as EventListenerOptions);
       }
@@ -2356,7 +2390,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         boundsRafRef.current = null;
       }
     };
-  }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, youtubeMode, scheduleDockedBoundsSync]);
+  }, [useSingleNativeEngine, isPhoneOverlayActive, isFloating, youtubeMode, scheduleDockedBoundsSync, syncDockedBoundsBurst]);
 
   // WebView HLS / native <video> lifecycle (used in youtubeMode, Web/iOS, or when overlay permission isn't granted)
   useEffect(() => {
@@ -2498,7 +2532,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         resolvedUrl.startsWith('http://127.0.0.1:') &&
         shouldProactivelySniffStreamContainer(displayStreamUrl)
       ) {
-        const probe = await probeLoopbackStreamContainer(resolvedUrl, 3200);
+        const probe = await probeLoopbackStreamContainer(resolvedUrl, 3800);
         if (cancelled) return;
         if (probe) {
           if (probe.container !== 'unknown') {
@@ -2513,14 +2547,12 @@ export const PlaybackPreviewPlayer = forwardRef<
           if (probe.moovBytes) {
             setDetectedMoovBytes(probe.moovBytes);
           }
-          const shouldPreferNativeExo =
-            isWebViewUnsupportedContainer(probe.container) ||
-            (probe.container === 'mp4' &&
-              (Boolean(probe.hasUnsupportedAudio) ||
-                (Boolean(probe.hasHevc) &&
-                  (video.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') === '' ||
-                    (probe.moovBytes ?? 0) >= 6 * 1024 * 1024 ||
-                    (probe.totalSizeBytes ?? 0) >= 1.2 * 1024 * 1024 * 1024))));
+          const browserCanPlayHevc =
+            video.canPlayType('video/mp4; codecs="hvc1.1.6.L120.90"') !== '' ||
+            video.canPlayType('video/mp4; codecs="hev1.1.6.L120.90"') !== '';
+          const shouldPreferNativeExo = shouldPromoteProbeToNativeExo(probe, {
+            browserCanPlayHevc,
+          });
           if (shouldPreferNativeExo) {
             const attemptKey = `${displayStreamUrl}::${retryNonce}`;
             if (await canAutoPromoteToExoNow()) {

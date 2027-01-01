@@ -5218,6 +5218,12 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @Override
+    protected void handleOnStop() {
+        FloatingPipService.setAppVisibleStatic(false);
+        super.handleOnStop();
+    }
+
+    @Override
     protected void handleOnResume() {
         super.handleOnResume();
         FloatingPipService.setAppVisibleStatic(true);

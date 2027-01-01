@@ -454,17 +454,51 @@ export function isWebViewUnsupportedContainer(container: StreamContainerType): b
 }
 
 /**
- * Identifies URLs whose real container often differs from ".mp4" (e.g. PikPak category=transcoded
- * raw MPEG-TS + HEVC served as application/octet-stream, extensionless cloud-drive downloads,
- * or explicit .mkv/.ts/.flv/.avi links) so we can fast-probe the opening bytes over loopback.
+ * Returns true when a 4 KB Range probe indicates the stream should skip WebView HTML5 <video>
+ * and immediately jump into Media3 ExoPlayer hardware decoding (avoiding duplicate huge moov downloads).
+ */
+export function shouldPromoteProbeToNativeExo(
+  probe: Pick<StreamContainerProbeResult, 'container'> &
+    Partial<
+      Pick<StreamContainerProbeResult, 'hasHevc' | 'hasUnsupportedAudio' | 'moovBytes' | 'totalSizeBytes'>
+    >,
+  options?: { browserCanPlayHevc?: boolean }
+): boolean {
+  if (isWebViewUnsupportedContainer(probe.container)) {
+    return true;
+  }
+  if (probe.container !== 'mp4') {
+    return false;
+  }
+  if (probe.hasUnsupportedAudio) {
+    return true;
+  }
+  const moovBytes = probe.moovBytes ?? 0;
+  const totalBytes = probe.totalSizeBytes ?? 0;
+  // Oversized moov index table (>= 6 MB) alone wastes huge bandwidth/memory inside WebView <video>
+  if (moovBytes >= 6 * 1024 * 1024) {
+    return true;
+  }
+  if (probe.hasHevc) {
+    if (!options?.browserCanPlayHevc) return true;
+    if (moovBytes >= 4 * 1024 * 1024) return true;
+    if (totalBytes >= 1024 * 1024 * 1024) return true;
+  }
+  return false;
+}
+
+/**
+ * Identifies URLs whose real container or codecs should be fast-probed via a single 4 KB Range RTT
+ * over loopback before WebView <video> starts downloading large indexes (PikPak transcoded/original,
+ * extensionless cloud downloads, MKV/TS/FLV/AVI, and direct MP4/M4V/MOV streams).
  */
 export function shouldProactivelySniffStreamContainer(url: string): boolean {
   const raw = (url || '').trim();
   if (!raw || !/^https?:\/\//i.test(raw)) return false;
-  if (/[?&]category=transcoded\b/i.test(raw)) return true;
+  if (/[?&]category=(?:transcoded|original)\b/i.test(raw)) return true;
   if (/mypikpak\.com\/download/i.test(raw)) return true;
   if (/\/download(?:\/|\?)|[?&]fid=|\/file\//i.test(raw)) return true;
-  if (/\.(?:ts|m2ts|mkv|flv|avi)(?:[?#]|$)/i.test(raw)) return true;
+  if (/\.(?:ts|m2ts|mkv|flv|avi|mp4|m4v|mov)(?:[?#]|$)/i.test(raw)) return true;
   return false;
 }
 

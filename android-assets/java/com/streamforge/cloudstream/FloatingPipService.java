@@ -1040,6 +1040,13 @@ public class FloatingPipService extends Service {
     private int dockRadiusDp = 0;
     private boolean dockVisible = true;
     private float dockAlpha = 1f;
+    private int lastAppliedRadiusDp = -1;
+    private int lastAppliedTexH = -1;
+    private int lastWmX = Integer.MIN_VALUE;
+    private int lastWmY = Integer.MIN_VALUE;
+    private int lastWmW = Integer.MIN_VALUE;
+    private int lastWmH = Integer.MIN_VALUE;
+    private int lastWmFlags = Integer.MIN_VALUE;
 
     // Saved screen-top overlay position/size so re-detaching returns seamlessly
     private boolean hasSavedOverlayRect = false;
@@ -1650,6 +1657,10 @@ public class FloatingPipService extends Service {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
                 if (wmParams == null || rootView == null) return;
+                if (isDockedMode && !isAppVisible) {
+                    animation.cancel();
+                    return;
+                }
                 float t = (Float) animation.getAnimatedValue();
                 wmParams.x = Math.round(startX + (endX - startX) * t);
                 wmParams.y = Math.round(startY + (endY - startY) * t);
@@ -1696,6 +1707,7 @@ public class FloatingPipService extends Service {
         if (isWarmingUp) {
             wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             rootView.setAlpha(0f);
+            rootView.setVisibility(View.GONE);
             if (hudLayer != null) {
                 hudLayer.animate().cancel();
                 hudLayer.setAlpha(0f);
@@ -1710,7 +1722,11 @@ public class FloatingPipService extends Service {
         }
         if (docked) {
             wmParams.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, dockRadiusDp)));
+            int targetRadius = Math.max(0, dockRadiusDp);
+            if (lastAppliedRadiusDp != targetRadius) {
+                rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, targetRadius));
+                lastAppliedRadiusDp = targetRadius;
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 rootView.setElevation(0f);
                 rootView.setClipToOutline(true);
@@ -1732,6 +1748,7 @@ public class FloatingPipService extends Service {
             mainHandler.removeCallbacks(hideHudRunnable);
         } else {
             wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            lastAppliedRadiusDp = -1;
             rootView.setBackground(roundedBg(Color.BLACK, Color.parseColor("#40FFFFFF"), 14));
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 rootView.setElevation(dp(14));
@@ -1792,6 +1809,9 @@ public class FloatingPipService extends Service {
         boolean showNow = visible && isAppVisible && width > 4 && height > 4 && clampedAlpha > 0.01f;
         if (!showNow) {
             rootView.setAlpha(0f);
+            if (rootView.getVisibility() != View.GONE) {
+                rootView.setVisibility(View.GONE);
+            }
             wmParams.x = 0;
             wmParams.y = 0;
             wmParams.width = 1;
@@ -1803,14 +1823,23 @@ public class FloatingPipService extends Service {
         if (Math.abs(rootView.getAlpha() - clampedAlpha) > 0.01f) {
             rootView.setAlpha(clampedAlpha);
         }
-        rootView.setVisibility(View.VISIBLE);
-        rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, Math.max(0, radiusDp)));
+        if (rootView.getVisibility() != View.VISIBLE) {
+            rootView.setVisibility(View.VISIBLE);
+        }
+        int targetRadius = Math.max(0, radiusDp);
+        if (lastAppliedRadiusDp != targetRadius) {
+            rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, targetRadius));
+            lastAppliedRadiusDp = targetRadius;
+        }
         if (textureView != null) {
-            ViewGroup.LayoutParams lp = textureView.getLayoutParams();
             int targetTexH = Math.max(height, dockFullH);
-            if (lp != null && lp.height != targetTexH) {
-                lp.height = targetTexH;
-                textureView.setLayoutParams(lp);
+            if (lastAppliedTexH != targetTexH) {
+                ViewGroup.LayoutParams lp = textureView.getLayoutParams();
+                if (lp != null && lp.height != targetTexH) {
+                    lp.height = targetTexH;
+                    textureView.setLayoutParams(lp);
+                }
+                lastAppliedTexH = targetTexH;
             }
             if (Math.abs(textureView.getTranslationY() - offsetY) > 0.5f) {
                 textureView.setTranslationY(offsetY);
@@ -1828,15 +1857,20 @@ public class FloatingPipService extends Service {
         isAppVisible = visible;
         if (rootView == null || wmParams == null) return;
         if (!isDockedMode) {
-            // Re-entering app while in desktop floating mode MUST keep overlay 100% interactive & visible!
-            if (visible && !isWarmingUp && !isDismissing) {
+            // Keep desktop floating overlay 100% interactive, opaque & visible whether in-app or backgrounded
+            if (!isWarmingUp && !isDismissing) {
+                cancelMorphAnimator();
                 wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
                 rootView.setVisibility(View.VISIBLE);
                 if (rootView.getAlpha() < 0.98f) {
                     rootView.animate().cancel();
                     rootView.setAlpha(1f);
                 }
-                clampAndUpdatePosition(wmParams.x, wmParams.y);
+                if (visible) {
+                    clampAndUpdatePosition(wmParams.x, wmParams.y);
+                } else {
+                    safeUpdateLayout();
+                }
             }
             return;
         }
@@ -1846,8 +1880,14 @@ public class FloatingPipService extends Service {
             return;
         }
         if (!visible) {
-            // Hide docked window when app is backgrounded; overlay mode keeps floating above all apps!
+            // Cancel any in-flight morph/size animation first so it cannot restore a stale mid-screen window!
+            cancelMorphAnimator();
+            cancelSizeAnimator();
+            rootView.animate().cancel();
             rootView.setAlpha(0f);
+            rootView.setVisibility(View.GONE);
+            wmParams.x = 0;
+            wmParams.y = 0;
             wmParams.width = 1;
             wmParams.height = 1;
             safeUpdateLayout();
@@ -1855,6 +1895,7 @@ public class FloatingPipService extends Service {
             clearProxyResponseCache();
             syncShadowLookAheadState(false);
         } else {
+            cancelMorphAnimator();
             applyDockedBounds(dockX, dockY, dockW, dockH, dockFullH, dockOffsetY, dockRadiusDp, dockVisible);
             if (sSubtitleEnabled && sSubtitleSyncEnabled) {
                 syncShadowLookAheadState(false);
@@ -4529,8 +4570,20 @@ public class FloatingPipService extends Service {
         if (!isDockedMode && !isWarmingUp) {
             wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         }
+        if (lastWmX == wmParams.x
+                && lastWmY == wmParams.y
+                && lastWmW == wmParams.width
+                && lastWmH == wmParams.height
+                && lastWmFlags == wmParams.flags) {
+            return;
+        }
         try {
             windowManager.updateViewLayout(rootView, wmParams);
+            lastWmX = wmParams.x;
+            lastWmY = wmParams.y;
+            lastWmW = wmParams.width;
+            lastWmH = wmParams.height;
+            lastWmFlags = wmParams.flags;
         } catch (Exception ignored) {
         }
     }

@@ -17,6 +17,7 @@ import {
   parseDetectedContainerHeader,
   parseMp4DurationSeconds,
   shouldProactivelySniffStreamContainer,
+  shouldPromoteProbeToNativeExo,
   sniffContainerFromBytes,
 } from './streamContainer';
 
@@ -92,7 +93,83 @@ test('shouldProactivelySniffStreamContainer matches PikPak category=transcoded a
   assert.equal(shouldProactivelySniffStreamContainer(pikpakTranscoded), true);
   assert.equal(shouldProactivelySniffStreamContainer(pikpakOriginal), true);
   assert.equal(shouldProactivelySniffStreamContainer('https://cdn.example.com/video.mkv'), true);
-  assert.equal(shouldProactivelySniffStreamContainer('https://cdn.example.com/movie.mp4'), false);
+  assert.equal(shouldProactivelySniffStreamContainer('https://cdn.example.com/movie.mp4'), true);
+  assert.equal(shouldProactivelySniffStreamContainer('https://cdn.example.com/clip.m4v?token=1'), true);
+  assert.equal(shouldProactivelySniffStreamContainer('https://cdn.example.com/clip.mov#t=10'), true);
+  assert.equal(shouldProactivelySniffStreamContainer('https://cdn.example.com/master.m3u8'), false);
+});
+
+test('shouldPromoteProbeToNativeExo promotes unsupported containers, HEVC, AC-3, and oversized moov indexes', () => {
+  assert.equal(
+    shouldPromoteProbeToNativeExo({ container: 'mpegts', hasHevc: false, hasUnsupportedAudio: false }),
+    true
+  );
+  assert.equal(
+    shouldPromoteProbeToNativeExo({ container: 'mkv', hasHevc: false, hasUnsupportedAudio: false }),
+    true
+  );
+  assert.equal(
+    shouldPromoteProbeToNativeExo({ container: 'hls', hasHevc: true, hasUnsupportedAudio: true }),
+    false
+  );
+  assert.equal(
+    shouldPromoteProbeToNativeExo({
+      container: 'mp4',
+      hasHevc: false,
+      hasUnsupportedAudio: true,
+      moovBytes: 256_000,
+    }),
+    true
+  );
+  assert.equal(
+    shouldPromoteProbeToNativeExo(
+      { container: 'mp4', hasHevc: true, hasUnsupportedAudio: false, moovBytes: 500_000 },
+      { browserCanPlayHevc: false }
+    ),
+    true
+  );
+  assert.equal(
+    shouldPromoteProbeToNativeExo(
+      { container: 'mp4', hasHevc: true, hasUnsupportedAudio: false, moovBytes: 4 * 1024 * 1024 },
+      { browserCanPlayHevc: true }
+    ),
+    true
+  );
+  assert.equal(
+    shouldPromoteProbeToNativeExo(
+      {
+        container: 'mp4',
+        hasHevc: true,
+        hasUnsupportedAudio: false,
+        moovBytes: 1 * 1024 * 1024,
+        totalSizeBytes: 1024 * 1024 * 1024,
+      },
+      { browserCanPlayHevc: true }
+    ),
+    true
+  );
+  // Huge moov index (>= 6 MB) alone promotes even if hvc1 is past the first 4 KB
+  assert.equal(
+    shouldPromoteProbeToNativeExo(
+      { container: 'mp4', hasHevc: false, hasUnsupportedAudio: false, moovBytes: 6 * 1024 * 1024 },
+      { browserCanPlayHevc: true }
+    ),
+    true
+  );
+  // Normal small H.264 MP4 stays on WebView HTML5 <video>
+  assert.equal(
+    shouldPromoteProbeToNativeExo(
+      {
+        container: 'mp4',
+        hasHevc: false,
+        hasUnsupportedAudio: false,
+        moovBytes: 512_000,
+        totalSizeBytes: 200 * 1024 * 1024,
+      },
+      { browserCanPlayHevc: false }
+    ),
+    false
+  );
 });
 
 test('formatting helpers produce clean Chinese messages and human-readable file sizes', () => {
@@ -150,6 +227,9 @@ test('Android Java media proxies & ExoPlayer include MPEG-TS magic sniffing, CBR
   assert.match(pipServiceSrc, /"seek_fwd"\.equals\(action\)/);
   assert.match(pipServiceSrc, /"seek_bwd"\.equals\(action\)/);
   assert.match(pipServiceSrc, /if \(isDockedMode && !isAppVisible\) return false;/);
+  assert.match(pipServiceSrc, /private int lastAppliedRadiusDp = -1;/);
+  assert.match(pipServiceSrc, /private int lastAppliedTexH = -1;/);
+  assert.match(pipServiceSrc, /cancelMorphAnimator\(\);[\s\S]*?rootView\.setVisibility\(View\.GONE\);/);
 
   const nativeBrowserSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src/lib/nativeBrowser.ts'),
@@ -162,6 +242,8 @@ test('Android Java media proxies & ExoPlayer include MPEG-TS magic sniffing, CBR
     'utf8'
   );
   assert.match(pluginSrc, /ret\.put\("buffering", FloatingPipService\.isBuffering\(\)\)/);
+  assert.match(pluginSrc, /protected void handleOnStop\(\)/);
+  assert.match(pluginSrc, /FloatingPipService\.setAppVisibleStatic\(false\)/);
 });
 
 test('MPEG-TS 33-bit PES PTS decoding and 188-byte piecewise seek interpolation match PikPak 7.66GB stream math', () => {
