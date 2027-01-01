@@ -1852,14 +1852,14 @@ public class FloatingPipService extends Service {
                 setDockWebViewTransparentStatic(true);
                 return;
             }
-            if (!mountedInActivity) {
-                try {
-                    windowManager.removeView(rootView);
-                } catch (Exception ignored) {
-                }
-            } else if (curParent instanceof ViewGroup) {
+            if (curParent instanceof ViewGroup) {
                 try {
                     ((ViewGroup) curParent).removeView(rootView);
+                } catch (Exception ignored) {
+                }
+            } else if (!mountedInActivity) {
+                try {
+                    windowManager.removeView(rootView);
                 } catch (Exception ignored) {
                 }
             }
@@ -4888,6 +4888,10 @@ public class FloatingPipService extends Service {
 
     private void safeUpdateLayout() {
         if (windowManager == null || rootView == null || wmParams == null) return;
+        // Never pass WindowManager.LayoutParams to rootView while mounted inside MainActivity's
+        // ContentFrameLayout — doing so overwrites FrameLayout.LayoutParams and triggers a
+        // ClassCastException in ViewGroup.measureChildWithMargins.
+        if (mountedInActivity || rootView.getParent() instanceof ViewGroup) return;
         // Safety invariant: a revealed desktop floating overlay MUST NEVER stay untouchable!
         if (!isDockedMode && !isWarmingUp) {
             wmParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
@@ -5101,6 +5105,7 @@ public class FloatingPipService extends Service {
 
     private void clampAndUpdatePosition(int x, int y) {
         if (wmParams == null || windowManager == null || rootView == null) return;
+        if (mountedInActivity || isDockedMode) return;
         DisplayMetrics dm = getResources().getDisplayMetrics();
         int marginX = Math.min(dp(SAFE_MARGIN_DP), Math.max(dp(4), (dm.widthPixels - currentWidthPx) / 2));
         int minY = getStatusBarHeightPx() + dp(4);
@@ -6882,8 +6887,15 @@ public class FloatingPipService extends Service {
 
     private void removeOverlayView() {
         if (rootView != null) {
-            if (mountedInActivity) {
+            if (mountedInActivity || rootView.getParent() instanceof ViewGroup) {
                 detachFromActivityHostAndRestoreWebView();
+                ViewParent stray = rootView.getParent();
+                if (stray instanceof ViewGroup) {
+                    try {
+                        ((ViewGroup) stray).removeView(rootView);
+                    } catch (Exception ignored) {
+                    }
+                }
             } else if (windowManager != null) {
                 try {
                     windowManager.removeView(rootView);
@@ -6963,7 +6975,7 @@ public class FloatingPipService extends Service {
             @Override
             public void run() {
                 if (rootView == null || wmParams == null || isDismissing) return;
-                if (!isDockedMode) {
+                if (!isDockedMode && !mountedInActivity) {
                     clampAndUpdatePosition(wmParams.x, wmParams.y);
                 }
             }

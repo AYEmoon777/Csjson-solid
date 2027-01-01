@@ -141,7 +141,12 @@ import {
   updateNativeFloatingPipBounds,
   type NativeDockRect,
 } from '../lib/nativeBrowser';
-import { applyNativeDockHoleCss, refreshNativeDockHoleCss } from '../lib/dockHole';
+import {
+  applyNativeDockHoleCss,
+  beginDockHoleDrag,
+  endDockHoleDrag,
+  refreshNativeDockHoleCss,
+} from '../lib/dockHole';
 import { loadSavedUpdateRepo } from '../lib/appUpdater';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
@@ -713,6 +718,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     vy: number;
     dy: number;
     active: boolean;
+    baseRect?: { left: number; top: number; width: number; height: number };
   } | null>(null);
   const [ytEntering, setYtEntering] = useState(false);
   const [isYtTransitioning, setIsYtTransitioning] = useState(false);
@@ -865,8 +871,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     };
   }, [isFloating, isFullscreen]);
 
-  // Push native ExoPlayer bounds & WebView punch-hole synchronously (same frame, alpha strictly 1.0)
-  const flushNativeBoundsMath = useCallback(
+  const commitNativeBoundsNow = useCallback(
     (rect: NativeDockRect) => {
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
         applyNativeDockHoleCss(null);
@@ -902,8 +907,49 @@ export const PlaybackPreviewPlayer = forwardRef<
     [useSingleNativeEngine]
   );
 
+  // Coalesce native ExoPlayer bounds IPC & WebView punch-hole updates to at most once per display frame
+  // (keeps video alpha strictly 1.0 while eliminating 240Hz touch-sample thrashing on Android WebView).
+  const flushNativeBoundsMath = useCallback(
+    (rect: NativeDockRect, immediate = false) => {
+      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
+        if (nativeRectRafRef.current !== null) {
+          window.cancelAnimationFrame(nativeRectRafRef.current);
+          nativeRectRafRef.current = null;
+        }
+        pendingNativeRectRef.current = null;
+        applyNativeDockHoleCss(null);
+        return;
+      }
+      if (immediate) {
+        if (nativeRectRafRef.current !== null) {
+          window.cancelAnimationFrame(nativeRectRafRef.current);
+          nativeRectRafRef.current = null;
+        }
+        pendingNativeRectRef.current = null;
+        commitNativeBoundsNow(rect);
+        return;
+      }
+      pendingNativeRectRef.current = rect;
+      if (nativeRectRafRef.current !== null) return;
+      nativeRectRafRef.current = window.requestAnimationFrame(() => {
+        nativeRectRafRef.current = null;
+        const latest = pendingNativeRectRef.current;
+        pendingNativeRectRef.current = null;
+        if (latest) {
+          commitNativeBoundsNow(latest);
+        }
+      });
+    },
+    [useSingleNativeEngine, commitNativeBoundsNow]
+  );
+
   const pushDockedBoundsNow = useCallback(
     (force = false) => {
+      if (nativeRectRafRef.current !== null) {
+        window.cancelAnimationFrame(nativeRectRafRef.current);
+        nativeRectRafRef.current = null;
+      }
+      pendingNativeRectRef.current = null;
       if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
         applyNativeDockHoleCss(null);
         return;
@@ -1282,7 +1328,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
       if (nativeRectRafRef.current !== null) {
         window.cancelAnimationFrame(nativeRectRafRef.current);
+        nativeRectRafRef.current = null;
       }
+      pendingNativeRectRef.current = null;
+      endDockHoleDrag();
       detachWindowDragRef.current?.();
       detachWindowDragRef.current = null;
     };
@@ -2351,6 +2400,12 @@ export const PlaybackPreviewPlayer = forwardRef<
       window.clearInterval(timer);
       nativeDockedStartedRef.current = false;
       isPhoneOverlayActiveRef.current = false;
+      if (nativeRectRafRef.current !== null) {
+        window.cancelAnimationFrame(nativeRectRafRef.current);
+        nativeRectRafRef.current = null;
+      }
+      pendingNativeRectRef.current = null;
+      endDockHoleDrag();
       applyNativeDockHoleCss(null);
       void stopNativeFloatingPip();
     };
@@ -3491,6 +3546,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         detachWindowDragRef.current?.();
         isDraggingRef.current = false;
       }
+      endDockHoleDrag();
       fsExitDragRef.current = null;
       ytDragRef.current = null;
       const card = cardRef.current;
@@ -4937,6 +4993,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     // Clear any in-flight drag/transform before switching orientation so touches never stall
     detachWindowDragRef.current?.();
     isDraggingRef.current = false;
+    endDockHoleDrag();
     fsExitDragRef.current = null;
     ytDragRef.current = null;
     if (cardRef.current) {
@@ -6000,6 +6057,16 @@ export const PlaybackPreviewPlayer = forwardRef<
               isDraggingRef.current = true;
               ytVideoSuppressClickRef.current = true;
               hideControlsNow();
+              if (videoWrapRef.current) {
+                const r = videoWrapRef.current.getBoundingClientRect();
+                fsDrag.baseRect = {
+                  left: r.left,
+                  top: r.top,
+                  width: r.width,
+                  height: r.height,
+                };
+              }
+              beginDockHoleDrag();
               if (cardRef.current) {
                 cardRef.current.style.willChange = 'transform';
               }
@@ -6025,16 +6092,20 @@ export const PlaybackPreviewPlayer = forwardRef<
             wrap.style.willChange = 'transform';
             wrap.style.transform = `translate3d(0, ${shiftY.toFixed(1)}px, 0)`;
             if (useSingleNativeEngine && !isPhoneOverlayActiveRef.current && nativeDockedStartedRef.current) {
-              const liveRect = wrap.getBoundingClientRect();
+              const base = fsDrag.baseRect;
+              const liveX = base ? base.left : 0;
+              const liveY = base ? base.top + shiftY : shiftY;
+              const liveW = base ? base.width : 0;
+              const liveH = base ? base.height : 0;
               flushNativeBoundsMath({
-                x: Math.round(liveRect.left),
-                y: Math.round(liveRect.top),
-                width: Math.round(liveRect.width),
-                height: Math.round(liveRect.height),
-                fullHeight: Math.round(liveRect.height),
+                x: Math.round(liveX),
+                y: Math.round(liveY),
+                width: Math.round(liveW),
+                height: Math.round(liveH),
+                fullHeight: Math.round(liveH),
                 offsetY: 0,
                 radiusDp: 0,
-                visible: liveRect.width > 4 && liveRect.height > 4,
+                visible: liveW > 4 && liveH > 4,
                 alpha: 1,
               });
             }
@@ -6076,6 +6147,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           const fsDrag = fsExitDragRef.current;
           fsExitDragRef.current = null;
           isDraggingRef.current = false;
+          endDockHoleDrag();
           if (wasBoosted || !fsDrag) return;
           if (!fsDrag.active) {
             if (performance.now() - startTime < 360) {
@@ -6195,6 +6267,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             isDraggingRef.current = true;
             ytVideoSuppressClickRef.current = true;
             hideControlsNow();
+            beginDockHoleDrag();
           }
           if (!drag.moved) return;
           // Allow free docking near ANY screen edge (top/bottom/left/right) with rubber-band resistance past edges
@@ -6218,6 +6291,7 @@ export const PlaybackPreviewPlayer = forwardRef<
           const drag = dragStateRef.current;
           dragStateRef.current = null;
           isDraggingRef.current = false;
+          endDockHoleDrag();
           if (!drag) return;
           const elapsed = performance.now() - drag.startTime;
           if (!drag.moved && elapsed < 360) {
@@ -6309,6 +6383,7 @@ export const PlaybackPreviewPlayer = forwardRef<
             isDraggingRef.current = true;
             ytVideoSuppressClickRef.current = true;
             hideControlsNow();
+            beginDockHoleDrag();
             if (cardRef.current) {
               cardRef.current.style.willChange = 'transform';
             }
@@ -6352,6 +6427,7 @@ export const PlaybackPreviewPlayer = forwardRef<
         const ytDrag = ytDragRef.current;
         ytDragRef.current = null;
         isDraggingRef.current = false;
+        endDockHoleDrag();
         if (wasBoosted || !ytDrag) return;
         if (!ytDrag.active) {
           if (performance.now() - startTime < 360) {
@@ -6390,6 +6466,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     detachWindowDragRef.current?.();
     dragStateRef.current = null;
     isDraggingRef.current = false;
+    endDockHoleDrag();
     ytVideoSuppressClickRef.current = true;
     stopMotionLoops();
     const curRect =

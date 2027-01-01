@@ -8,7 +8,7 @@ export interface DockHoleRect {
   viewportHeight?: number;
 }
 
-const CORNER_SEGMENTS = 6;
+const CORNER_SEGMENTS = 3;
 
 function appendRoundedHolePoints(
   pts: string[],
@@ -118,7 +118,20 @@ export function toLocalElementHole(
 }
 
 let activeHole: DockHoleRect | null = null;
+let isHoleDragging = false;
+let cachedTargets: Array<{ el: HTMLElement; rect: DOMRect }> | null = null;
 const lastClipByEl = new WeakMap<HTMLElement, string>();
+
+function captureHoleTargets(): Array<{ el: HTMLElement; rect: DOMRect }> {
+  if (typeof document === 'undefined') return [];
+  const targets = document.querySelectorAll<HTMLElement>('[data-sf-hole-target="true"]');
+  const list: Array<{ el: HTMLElement; rect: DOMRect }> = [];
+  for (let i = 0; i < targets.length; i++) {
+    const el = targets[i];
+    list.push({ el, rect: el.getBoundingClientRect() });
+  }
+  return list;
+}
 
 function clearAllElementClips(): void {
   if (typeof document === 'undefined') return;
@@ -133,23 +146,61 @@ function clearAllElementClips(): void {
   }
 }
 
+function applyClipToElement(el: HTMLElement, rect: DOMRect, hole: DockHoleRect): void {
+  const localHole = toLocalElementHole(hole, rect);
+  const nextClip = localHole ? buildDockHoleClipPath(localHole) : 'none';
+  const stored = nextClip === 'none' ? '' : nextClip;
+  if (lastClipByEl.get(el) === stored) return;
+  el.style.clipPath = stored;
+  if (stored) {
+    el.style.setProperty('-webkit-clip-path', stored);
+  } else {
+    el.style.removeProperty('-webkit-clip-path');
+  }
+  lastClipByEl.set(el, stored);
+}
+
 function syncElementClips(hole: DockHoleRect): void {
   if (typeof document === 'undefined') return;
+  if (isHoleDragging && cachedTargets) {
+    for (let i = 0; i < cachedTargets.length; i++) {
+      const entry = cachedTargets[i];
+      applyClipToElement(entry.el, entry.rect, hole);
+    }
+    return;
+  }
   const targets = document.querySelectorAll<HTMLElement>('[data-sf-hole-target="true"]');
   for (let i = 0; i < targets.length; i++) {
     const el = targets[i];
-    const rect = el.getBoundingClientRect();
-    const localHole = toLocalElementHole(hole, rect);
-    const nextClip = localHole ? buildDockHoleClipPath(localHole) : 'none';
-    const stored = nextClip === 'none' ? '' : nextClip;
-    if (lastClipByEl.get(el) === stored) continue;
-    el.style.clipPath = stored;
-    if (stored) {
-      el.style.setProperty('-webkit-clip-path', stored);
-    } else {
-      el.style.removeProperty('-webkit-clip-path');
-    }
-    lastClipByEl.set(el, stored);
+    applyClipToElement(el, el.getBoundingClientRect(), hole);
+  }
+}
+
+/**
+ * Caches all `[data-sf-hole-target="true"]` elements and their bounding rects once at drag start
+ * (eliminating per-frame forced layout reflows) and pauses expensive TopBar backdrop blur while dragging.
+ */
+export function beginDockHoleDrag(): void {
+  if (typeof document === 'undefined') return;
+  isHoleDragging = true;
+  cachedTargets = captureHoleTargets();
+  const root = document.documentElement;
+  if (root.getAttribute('data-sf-hole-dragging') !== '1') {
+    root.setAttribute('data-sf-hole-dragging', '1');
+  }
+}
+
+/**
+ * Ends drag-mode caching, restores TopBar backdrop blur, and re-projects the active hole cleanly.
+ */
+export function endDockHoleDrag(): void {
+  if (typeof document === 'undefined') return;
+  if (!isHoleDragging && !cachedTargets) return;
+  isHoleDragging = false;
+  cachedTargets = null;
+  document.documentElement.removeAttribute('data-sf-hole-dragging');
+  if (activeHole) {
+    syncElementClips(activeHole);
   }
 }
 
@@ -170,13 +221,24 @@ export function applyNativeDockHoleCss(hole: DockHoleRect | null): void {
     return;
   }
 
-  activeHole = {
-    x: hole.x,
-    y: hole.y,
-    width: hole.width,
-    height: hole.height,
+  const next: DockHoleRect = {
+    x: Math.round(hole.x),
+    y: Math.round(hole.y),
+    width: Math.round(hole.width),
+    height: Math.round(hole.height),
     radius: Math.max(0, Math.round(hole.radius ?? 0)),
   };
+  if (
+    activeHole &&
+    activeHole.x === next.x &&
+    activeHole.y === next.y &&
+    activeHole.width === next.width &&
+    activeHole.height === next.height &&
+    activeHole.radius === next.radius
+  ) {
+    return;
+  }
+  activeHole = next;
   if (root.getAttribute('data-sf-native-hole') !== '1') {
     root.setAttribute('data-sf-native-hole', '1');
   }
@@ -189,5 +251,8 @@ export function applyNativeDockHoleCss(hole: DockHoleRect | null): void {
  */
 export function refreshNativeDockHoleCss(): void {
   if (!activeHole || typeof document === 'undefined') return;
+  if (isHoleDragging) {
+    cachedTargets = captureHoleTargets();
+  }
   syncElementClips(activeHole);
 }

@@ -14,6 +14,12 @@ html[data-sf-native-hole="1"] #sf-app-root {
   background-color: transparent !important;
 }
 
+/* Pause expensive TopBar blur framebuffer recomputation while actively dragging the video window */
+html[data-sf-hole-dragging="1"] [data-app-topbar="true"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
 @layer base {
   html, body {
     overscroll-behavior-y: none;

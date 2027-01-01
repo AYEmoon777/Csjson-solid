@@ -72,7 +72,7 @@ test('buildDockHoleClipPath generates valid evenodd polygon cutouts for sharp, r
     viewportHeight: 900,
   });
   assert.match(rounded, /^polygon\(evenodd, 0px 0px, 366px 0px, 366px 900px, 0px 900px, 0px 0px, /);
-  assert.ok(rounded.split(',').length > 24, 'rounded hole should contain smooth arc vertices');
+  assert.ok(rounded.split(',').length >= 24 && rounded.split(',').length <= 28, 'rounded hole should contain compact smooth arc vertices');
 });
 
 test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) without overlay detachment', () => {
@@ -88,6 +88,10 @@ test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) wi
   assert.match(pipJava, /Looper\.myLooper\(\) == Looper\.getMainLooper\(\)/);
   assert.match(pipJava, /rebindTextureViewAfterReparent\(\);/);
   assert.match(pipJava, /restoreDockWebViewBgStatic\(\);/);
+  // Regression guards against WindowManager.LayoutParams overwriting FrameLayout.LayoutParams
+  assert.match(pipJava, /private void safeUpdateLayout\(\)[\s\S]*?if \(mountedInActivity \|\| rootView\.getParent\(\) instanceof ViewGroup\) return;/);
+  assert.match(pipJava, /private void clampAndUpdatePosition\(int x, int y\)[\s\S]*?if \(mountedInActivity \|\| isDockedMode\) return;/);
+  assert.match(pipJava, /if \(!isDockedMode && !mountedInActivity\) \{\s*clampAndUpdatePosition\(/);
 
   const pluginJava = fs.readFileSync(
     path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/NativeBrowserPlugin.java'),
@@ -105,9 +109,19 @@ test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) wi
   assert.doesNotMatch(playerSrc, /\? 0\.58|\? 0\.72|\? 0\.76|\? 0\.42/);
   assert.match(playerSrc, /applyNativeDockHoleCss\(/);
   assert.match(playerSrc, /refreshNativeDockHoleCss\(/);
-  assert.match(playerSrc, /const liveRect = wrap\.getBoundingClientRect\(\);[\s\S]*?flushNativeBoundsMath\(/);
+  assert.match(playerSrc, /beginDockHoleDrag\(\)/);
+  assert.match(playerSrc, /endDockHoleDrag\(\)/);
+  assert.match(playerSrc, /nativeRectRafRef\.current = window\.requestAnimationFrame\(/);
+  assert.match(playerSrc, /const base = fsDrag\.baseRect;[\s\S]*?flushNativeBoundsMath\(/);
 
   const dockHoleSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/dockHole.ts'), 'utf8');
+  assert.match(dockHoleSrc, /const CORNER_SEGMENTS = 3;/);
+  assert.match(dockHoleSrc, /export function beginDockHoleDrag\(/);
+  assert.match(dockHoleSrc, /export function endDockHoleDrag\(/);
+  assert.match(dockHoleSrc, /data-sf-hole-dragging/);
   assert.match(dockHoleSrc, /toLocalElementHole\(hole, rect\)/);
   assert.match(dockHoleSrc, /el\.getBoundingClientRect\(\)/);
+
+  const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+  assert.match(cssSrc, /html\[data-sf-hole-dragging="1"\] \[data-app-topbar="true"\]/);
 });
