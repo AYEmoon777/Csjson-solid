@@ -141,7 +141,7 @@ import {
   updateNativeFloatingPipBounds,
   type NativeDockRect,
 } from '../lib/nativeBrowser';
-import { applyNativeDockHoleCss } from '../lib/dockHole';
+import { applyNativeDockHoleCss, refreshNativeDockHoleCss } from '../lib/dockHole';
 import { loadSavedUpdateRepo } from '../lib/appUpdater';
 import { inferPlaybackStreamType } from '../lib/streamLinkProfile';
 import {
@@ -2412,6 +2412,15 @@ export const PlaybackPreviewPlayer = forwardRef<
       }
     };
     const onScrollOrResize = () => scheduleDockedBoundsSync();
+    let holeScrollRaf: number | null = null;
+    const onHoleScroll = () => {
+      if (!inActivityHoleActiveRef.current) return;
+      if (holeScrollRaf !== null) return;
+      holeScrollRaf = window.requestAnimationFrame(() => {
+        holeScrollRaf = null;
+        refreshNativeDockHoleCss();
+      });
+    };
     document.addEventListener('visibilitychange', onVisibilityOrFocus);
     window.addEventListener('pagehide', hideDockedOnBackground);
     window.addEventListener('blur', hideDockedOnBackground);
@@ -2420,6 +2429,8 @@ export const PlaybackPreviewPlayer = forwardRef<
     window.addEventListener('orientationchange', onScrollOrResize, { passive: true });
     if (!youtubeMode) {
       window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
+    } else {
+      window.addEventListener('scroll', onHoleScroll, { passive: true, capture: true });
     }
     const ro =
       !youtubeMode && typeof ResizeObserver !== 'undefined' && videoWrapRef.current
@@ -2435,6 +2446,12 @@ export const PlaybackPreviewPlayer = forwardRef<
       window.removeEventListener('focus', onVisibilityOrFocus);
       if (!youtubeMode) {
         window.removeEventListener('scroll', onScrollOrResize, { capture: true } as EventListenerOptions);
+      } else {
+        window.removeEventListener('scroll', onHoleScroll, { capture: true } as EventListenerOptions);
+      }
+      if (holeScrollRaf !== null) {
+        window.cancelAnimationFrame(holeScrollRaf);
+        holeScrollRaf = null;
       }
       window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('orientationchange', onScrollOrResize);

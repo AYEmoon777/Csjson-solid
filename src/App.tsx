@@ -36,6 +36,7 @@ import {
   type YoutubeCinemaBackdropStyle,
 } from './components/PlaybackPreviewPlayer';
 import { getTopBarBottomOffset } from './lib/pipGeometry';
+import { refreshNativeDockHoleCss } from './lib/dockHole';
 import {
   BUILD_APP_VERSION,
   BUILD_APP_VERSION_CODE,
@@ -180,6 +181,10 @@ export default function App() {
   const [workspaces, setWorkspaces] = useState<RepoWorkspace[]>(initialState.workspaces);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>(initialState.activeId);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('extractor');
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => refreshNativeDockHoleCss());
+    return () => window.cancelAnimationFrame(id);
+  }, [activeTab]);
   const [selectedSiteId, setSelectedSiteId] = useState<string | null>(() => {
     const active =
       initialState.workspaces.find((w) => w.id === initialState.activeId) ||
@@ -2694,7 +2699,10 @@ export default function App() {
           !updateModalOpen &&
           !updateBannerDismissed &&
           loadSkippedUpdateTag() !== updateCheckResult.latest.tagName && (
-            <div className="animate-sf-banner-in mb-4 rounded-xl border border-blue-200 bg-blue-50/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900 shadow-xs">
+            <div
+              data-sf-hole-target="true"
+              className="animate-sf-banner-in mb-4 rounded-xl border border-blue-200 bg-blue-50/90 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900 shadow-xs"
+            >
               <span className="font-medium">
                 发现新版本 {updateCheckResult.latest.tagName}
                 {updateCheckResult.latest.buildCode > 0

@@ -8,7 +8,7 @@ export interface DockHoleRect {
   viewportHeight?: number;
 }
 
-const CORNER_SEGMENTS = 5;
+const CORNER_SEGMENTS = 6;
 
 function appendRoundedHolePoints(
   pts: string[],
@@ -40,92 +40,154 @@ function appendRoundedHolePoints(
     }
   };
 
-  // Trace rounded hole clockwise starting from top-left arc end
+  // Trace rounded hole clockwise (NOT clamped to container edges so straddling arcs stay exact)
   pushArc(left + r, top + r, Math.PI, Math.PI * 1.5);
   pushArc(right - r, top + r, Math.PI * 1.5, Math.PI * 2);
   pushArc(right - r, bottom - r, 0, Math.PI * 0.5);
   pushArc(left + r, bottom - r, Math.PI * 0.5, Math.PI);
-  // Close hole cleanly back to exact start point before returning to outer edge
   pts.push(`${left.toFixed(1)}px ${(top + r).toFixed(1)}px`);
 }
 
 /**
- * Builds an `evenodd` CSS `clip-path: polygon(...)` string covering the full viewport
- * with a transparent rounded-rectangle cutout for the opaque native video underneath WebView.
- * Uses `polygon(evenodd, ...)` (supported on all Android WebView versions Chromium 24+).
+ * Builds an `evenodd` CSS `clip-path: polygon(...)` string in the target element's OWN
+ * local border-box coordinate space (0,0 .. boxWidth,boxHeight).
+ * Returns 'none' if the hole is empty or does not intersect the target element's box.
  */
 export function buildDockHoleClipPath(hole: DockHoleRect | null): string {
-  if (!hole) return 'none';
-  const vw = Math.max(
+  if (!hole || hole.width <= 2 || hole.height <= 2) return 'none';
+  const boxW = Math.max(
     1,
     Math.round(hole.viewportWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 0))
   );
-  const vh = Math.max(
+  const boxH = Math.max(
     1,
     Math.round(hole.viewportHeight ?? (typeof window !== 'undefined' ? window.innerHeight : 0))
   );
-  const left = Math.max(0, Math.min(vw, hole.x));
-  const top = Math.max(0, Math.min(vh, hole.y));
-  const right = Math.max(left, Math.min(vw, hole.x + hole.width));
-  const bottom = Math.max(top, Math.min(vh, hole.y + hole.height));
+  const left = hole.x;
+  const top = hole.y;
+  const right = hole.x + hole.width;
+  const bottom = hole.y + hole.height;
 
-  if (right - left <= 2 || bottom - top <= 2) {
+  // Fast skip if hole lies completely outside this element's box
+  if (right <= 0 || bottom <= 0 || left >= boxW || top >= boxH) {
     return 'none';
   }
 
-  // Degenerate bridge from outer viewport top-left -> hole start -> outer viewport boundary
   const pts: string[] = [
     '0px 0px',
-    `${vw}px 0px`,
-    `${vw}px ${vh}px`,
-    `0px ${vh}px`,
+    `${boxW}px 0px`,
+    `${boxW}px ${boxH}px`,
+    `0px ${boxH}px`,
     '0px 0px',
   ];
   appendRoundedHolePoints(pts, left, top, right, bottom, hole.radius ?? 0);
-  // Return to outer ring seam so evenodd fills strictly outside the hole
   pts.push('0px 0px');
   return `polygon(evenodd, ${pts.join(', ')})`;
 }
 
-let lastAppliedHoleKey = '';
+/**
+ * Computes the hole rect translated into an element's own local border-box coordinate space.
+ * Returns null if the element does not overlap the viewport-space hole at all.
+ */
+export function toLocalElementHole(
+  hole: { x: number; y: number; width: number; height: number; radius?: number },
+  elementRect: { left: number; top: number; width: number; height: number }
+): DockHoleRect | null {
+  if (elementRect.width <= 1 || elementRect.height <= 1 || hole.width <= 2 || hole.height <= 2) {
+    return null;
+  }
+  const localX = hole.x - elementRect.left;
+  const localY = hole.y - elementRect.top;
+  if (
+    localX + hole.width <= 0 ||
+    localY + hole.height <= 0 ||
+    localX >= elementRect.width ||
+    localY >= elementRect.height
+  ) {
+    return null;
+  }
+  return {
+    x: localX,
+    y: localY,
+    width: hole.width,
+    height: hole.height,
+    radius: hole.radius ?? 0,
+    viewportWidth: elementRect.width,
+    viewportHeight: elementRect.height,
+  };
+}
+
+let activeHole: DockHoleRect | null = null;
+const lastClipByEl = new WeakMap<HTMLElement, string>();
+
+function clearAllElementClips(): void {
+  if (typeof document === 'undefined') return;
+  const targets = document.querySelectorAll<HTMLElement>('[data-sf-hole-target="true"]');
+  for (let i = 0; i < targets.length; i++) {
+    const el = targets[i];
+    if (lastClipByEl.get(el) !== '') {
+      el.style.clipPath = '';
+      el.style.removeProperty('-webkit-clip-path');
+      lastClipByEl.set(el, '');
+    }
+  }
+}
+
+function syncElementClips(hole: DockHoleRect): void {
+  if (typeof document === 'undefined') return;
+  const targets = document.querySelectorAll<HTMLElement>('[data-sf-hole-target="true"]');
+  for (let i = 0; i < targets.length; i++) {
+    const el = targets[i];
+    const rect = el.getBoundingClientRect();
+    const localHole = toLocalElementHole(hole, rect);
+    const nextClip = localHole ? buildDockHoleClipPath(localHole) : 'none';
+    const stored = nextClip === 'none' ? '' : nextClip;
+    if (lastClipByEl.get(el) === stored) continue;
+    el.style.clipPath = stored;
+    if (stored) {
+      el.style.setProperty('-webkit-clip-path', stored);
+    } else {
+      el.style.removeProperty('-webkit-clip-path');
+    }
+    lastClipByEl.set(el, stored);
+  }
+}
 
 /**
- * Synchronously updates the document-level punch-hole CSS variable & flag so the 100%-opaque
- * in-Activity native ExoPlayer surface underneath WebView shows through with ZERO opacity dimming.
+ * Synchronously punches an exact rounded-rect hole through every overlapping `[data-sf-hole-target="true"]`
+ * element in its OWN local coordinate space so the 100%-opaque in-Activity native ExoPlayer underneath
+ * shows through with zero offset, zero card overlap, and zero opacity dimming.
  */
 export function applyNativeDockHoleCss(hole: DockHoleRect | null): void {
   if (typeof document === 'undefined') return;
   const root = document.documentElement;
   if (!hole || hole.width <= 4 || hole.height <= 4) {
-    if (lastAppliedHoleKey === '') return;
-    lastAppliedHoleKey = '';
+    if (!activeHole) return;
+    activeHole = null;
     root.removeAttribute('data-sf-native-hole');
     root.style.removeProperty('--sf-dock-hole-clip');
+    clearAllElementClips();
     return;
   }
 
-  const vw = Math.round(hole.viewportWidth ?? (typeof window !== 'undefined' ? window.innerWidth : 0));
-  const vh = Math.round(hole.viewportHeight ?? (typeof window !== 'undefined' ? window.innerHeight : 0));
-  const r = Math.max(0, Math.round(hole.radius ?? 0));
-  const key = `${Math.round(hole.x)},${Math.round(hole.y)},${Math.round(hole.width)},${Math.round(hole.height)},${r},${vw},${vh}`;
-  if (key === lastAppliedHoleKey) return;
-  lastAppliedHoleKey = key;
-
-  const clip = buildDockHoleClipPath({
-    x: Math.round(hole.x),
-    y: Math.round(hole.y),
-    width: Math.round(hole.width),
-    height: Math.round(hole.height),
-    radius: r,
-    viewportWidth: vw,
-    viewportHeight: vh,
-  });
-  if (clip === 'none') {
-    lastAppliedHoleKey = '';
-    root.removeAttribute('data-sf-native-hole');
-    root.style.removeProperty('--sf-dock-hole-clip');
-    return;
+  activeHole = {
+    x: hole.x,
+    y: hole.y,
+    width: hole.width,
+    height: hole.height,
+    radius: Math.max(0, Math.round(hole.radius ?? 0)),
+  };
+  if (root.getAttribute('data-sf-native-hole') !== '1') {
+    root.setAttribute('data-sf-native-hole', '1');
   }
-  root.setAttribute('data-sf-native-hole', '1');
-  root.style.setProperty('--sf-dock-hole-clip', clip);
+  syncElementClips(activeHole);
+}
+
+/**
+ * Re-projects the active viewport hole into each target element's local coordinates on scroll/resize
+ * without triggering any native IPC if the video window itself did not move.
+ */
+export function refreshNativeDockHoleCss(): void {
+  if (!activeHole || typeof document === 'undefined') return;
+  syncElementClips(activeHole);
 }

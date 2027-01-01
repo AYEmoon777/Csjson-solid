@@ -2,12 +2,51 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { buildDockHoleClipPath } from './dockHole';
+import { buildDockHoleClipPath, toLocalElementHole } from './dockHole';
 
-test('buildDockHoleClipPath generates valid evenodd polygon cutouts for sharp and rounded rects', () => {
+test('toLocalElementHole converts viewport hole coordinates into each element local box space', () => {
+  // Exact reproduction of Screenshot 2: floating mini player at (110, 465, 250x140)
+  // while ExtractorWorkbench card wrapper starts at (12, 240)
+  const local = toLocalElementHole(
+    { x: 110, y: 465, width: 250, height: 140, radius: 14 },
+    { left: 12, top: 240, width: 366, height: 900 }
+  );
+  assert.deepEqual(local, {
+    x: 98,
+    y: 225,
+    width: 250,
+    height: 140,
+    radius: 14,
+    viewportWidth: 366,
+    viewportHeight: 900,
+  });
+
+  // Non-overlapping element (e.g. TopBar above floating mini player) skips clipping entirely
+  const skipped = toLocalElementHole(
+    { x: 110, y: 465, width: 250, height: 140, radius: 14 },
+    { left: 0, top: 0, width: 390, height: 112 }
+  );
+  assert.equal(skipped, null);
+
+  // Straddling element keeps exact negative local origin so rounded arcs never distort
+  const straddle = toLocalElementHole(
+    { x: 100, y: 90, width: 250, height: 140, radius: 14 },
+    { left: 0, top: 112, width: 390, height: 732 }
+  );
+  assert.equal(straddle?.y, -22);
+  assert.equal(straddle?.height, 140);
+  assert.equal(straddle?.radius, 14);
+});
+
+test('buildDockHoleClipPath generates valid evenodd polygon cutouts for sharp, rounded, and straddling rects', () => {
   assert.equal(buildDockHoleClipPath(null), 'none');
   assert.equal(
     buildDockHoleClipPath({ x: 10, y: 20, width: 0, height: 100, viewportWidth: 400, viewportHeight: 800 }),
+    'none'
+  );
+  // Completely outside element box returns 'none'
+  assert.equal(
+    buildDockHoleClipPath({ x: 10, y: 500, width: 200, height: 120, viewportWidth: 390, viewportHeight: 112 }),
     'none'
   );
 
@@ -24,16 +63,16 @@ test('buildDockHoleClipPath generates valid evenodd polygon cutouts for sharp an
   assert.match(sharp, /0\.0px 56\.0px, 390\.0px 56\.0px, 390\.0px 276\.0px, 0\.0px 276\.0px, 0\.0px 56\.0px, 0px 0px\)$/);
 
   const rounded = buildDockHoleClipPath({
-    x: 120,
-    y: 520,
+    x: 98,
+    y: 225,
     width: 250,
     height: 140,
     radius: 14,
-    viewportWidth: 390,
-    viewportHeight: 844,
+    viewportWidth: 366,
+    viewportHeight: 900,
   });
-  assert.match(rounded, /^polygon\(evenodd, /);
-  assert.ok(rounded.split(',').length > 20, 'rounded hole should contain smooth arc vertices');
+  assert.match(rounded, /^polygon\(evenodd, 0px 0px, 366px 0px, 366px 900px, 0px 900px, 0px 0px, /);
+  assert.ok(rounded.split(',').length > 24, 'rounded hole should contain smooth arc vertices');
 });
 
 test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) without overlay detachment', () => {
@@ -65,5 +104,10 @@ test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) wi
   );
   assert.doesNotMatch(playerSrc, /\? 0\.58|\? 0\.72|\? 0\.76|\? 0\.42/);
   assert.match(playerSrc, /applyNativeDockHoleCss\(/);
+  assert.match(playerSrc, /refreshNativeDockHoleCss\(/);
   assert.match(playerSrc, /const liveRect = wrap\.getBoundingClientRect\(\);[\s\S]*?flushNativeBoundsMath\(/);
+
+  const dockHoleSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/dockHole.ts'), 'utf8');
+  assert.match(dockHoleSrc, /toLocalElementHole\(hole, rect\)/);
+  assert.match(dockHoleSrc, /el\.getBoundingClientRect\(\)/);
 });
