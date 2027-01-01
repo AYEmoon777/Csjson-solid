@@ -1817,11 +1817,14 @@ export async function fastDecryptEpisodeSmart(
 
 /**
  * Fetches text or JSON for multi-video catalog streaming across Android APK
- * (native SOCKS5 proxy -> CapacitorHttp) and Web (/api/fetch-html).
+ * (native SOCKS5 proxy / CapacitorHttp) and Web (/api/quark-share or /api/fetch-html).
  */
 export async function fetchMultiVideoCatalogTextSmart(
   targetUrl: string,
   options?: {
+    method?: 'GET' | 'POST';
+    body?: string;
+    contentType?: string;
     referer?: string;
     accept?: string;
     cookie?: string;
@@ -1833,14 +1836,22 @@ export async function fetchMultiVideoCatalogTextSmart(
 ): Promise<{ finalUrl: string; status: number; body: string } | null> {
   const timeoutMs = Math.max(2500, Math.min(20000, options?.timeoutMs ?? 10000));
   const useProxy = options?.useProxy !== false;
+  const method = options?.method || 'GET';
   const hostSession = getEphemeralHostSession(targetUrl);
   const cookie = dedupeCookieHeader(options?.cookie, hostSession?.cookies) || undefined;
-  const ua = options?.userAgent?.trim() || hostSession?.userAgent || MOBILE_UA;
+  const isQuarkApi = /^https:\/\/drive-(?:pc|h)\.quark\.cn\/1\/clouddrive\/share\/sharepage\/(token|detail)/i.test(
+    targetUrl
+  );
+  const ua =
+    options?.userAgent?.trim() ||
+    (isQuarkApi ? DESKTOP_UA : hostSession?.userAgent || MOBILE_UA);
   const referer = options?.referer?.trim() || targetUrl;
   const reqHeaders: Record<string, string> = {
     'User-Agent': ua,
     Accept: options?.accept || 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
     Referer: referer,
+    ...(isQuarkApi ? { Origin: 'https://pan.quark.cn' } : {}),
+    ...(options?.contentType ? { 'Content-Type': options.contentType } : {}),
     ...(cookie ? { Cookie: cookie } : {}),
   };
 
@@ -1853,26 +1864,40 @@ export async function fetchMultiVideoCatalogTextSmart(
       shouldUseProxyForRequest(useProxy) && isNativeProxyHttpAvailable();
 
     if (isNativeAndroidApp() && (routeViaNativeSocks || nativeHttp)) {
-      if (routeViaNativeSocks) {
-        const proxied = await nativeProxyHttpRequest({
-          url: targetUrl,
-          method: 'GET',
-          headers: reqHeaders,
-          connectTimeout: timeoutMs,
-          readTimeout: timeoutMs,
-          responseType: 'text',
-          useProxy: true,
-        });
-        if (options?.signal?.aborted) return null;
-        if (proxied && proxied.status >= 200 && proxied.status < 400 && proxied.data) {
-          return {
-            finalUrl: proxied.url || targetUrl,
-            status: proxied.status,
-            body: proxied.data,
-          };
+      const tryNativeDirect = async () => {
+        if (!nativeHttp) return null;
+        if (method === 'POST' && typeof nativeHttp.request === 'function') {
+          let parsedBody: unknown = options?.body;
+          if (
+            options?.body &&
+            options?.contentType?.toLowerCase().includes('application/json')
+          ) {
+            try {
+              parsedBody = JSON.parse(options.body);
+            } catch {
+              parsedBody = options.body;
+            }
+          }
+          const res = await nativeHttp.request({
+            url: targetUrl,
+            method: 'POST',
+            headers: reqHeaders,
+            data: parsedBody,
+            connectTimeout: timeoutMs,
+            readTimeout: timeoutMs,
+            responseType: 'text',
+          });
+          if (options?.signal?.aborted) return null;
+          if (res.data !== undefined && res.data !== null && (isQuarkApi || (res.status >= 200 && res.status < 400))) {
+            const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
+            return {
+              finalUrl: res.url || targetUrl,
+              status: res.status,
+              body,
+            };
+          }
+          return null;
         }
-      }
-      if (nativeHttp) {
         const res = await nativeHttp.get({
           url: targetUrl,
           headers: reqHeaders,
@@ -1881,7 +1906,7 @@ export async function fetchMultiVideoCatalogTextSmart(
           responseType: 'text',
         });
         if (options?.signal?.aborted) return null;
-        if (res.status >= 200 && res.status < 400 && res.data !== undefined && res.data !== null) {
+        if (res.data !== undefined && res.data !== null && (isQuarkApi || (res.status >= 200 && res.status < 400))) {
           const body = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
           return {
             finalUrl: res.url || targetUrl,
@@ -1889,8 +1914,98 @@ export async function fetchMultiVideoCatalogTextSmart(
             body,
           };
         }
+        return null;
+      };
+
+      const tryNativeProxy = async () => {
+        if (!routeViaNativeSocks) return null;
+        const proxied = await nativeProxyHttpRequest({
+          url: targetUrl,
+          method,
+          headers: reqHeaders,
+          ...(options?.body !== undefined ? { data: options.body } : {}),
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
+          responseType: 'text',
+          useProxy: true,
+        });
+        if (options?.signal?.aborted) return null;
+        if (proxied && proxied.data && (isQuarkApi || (proxied.status >= 200 && proxied.status < 400))) {
+          return {
+            finalUrl: proxied.url || targetUrl,
+            status: proxied.status,
+            body: proxied.data,
+          };
+        }
+        return null;
+      };
+
+      // Quark is a domestic Chinese CDN — prefer direct HTTP first on Android, then fall back to SOCKS5 proxy.
+      if (isQuarkApi) {
+        const directRes = await tryNativeDirect().catch(() => null);
+        if (directRes) return directRes;
+        const proxyRes = await tryNativeProxy().catch(() => null);
+        if (proxyRes) return proxyRes;
+        return null;
       }
+
+      const proxyRes = await tryNativeProxy().catch(() => null);
+      if (proxyRes) return proxyRes;
+      const directRes = await tryNativeDirect().catch(() => null);
+      if (directRes) return directRes;
       return null;
+    }
+
+    // Web backend route for Quark share token/detail APIs (avoids CORS with strict host allowlist)
+    if (isQuarkApi) {
+      const actionMatch = targetUrl.match(/\/sharepage\/(token|detail)/i);
+      const action = actionMatch?.[1]?.toLowerCase() === 'token' ? 'token' : 'detail';
+      let payload: Record<string, unknown>;
+      if (action === 'token') {
+        let pwdId = '';
+        let passcode = '';
+        if (options?.body) {
+          try {
+            const parsed = JSON.parse(options.body) as { pwd_id?: string; passcode?: string };
+            pwdId = parsed.pwd_id || '';
+            passcode = parsed.passcode || '';
+          } catch {
+            // ignore
+          }
+        }
+        payload = { action: 'token', pwdId, passcode, ...(cookie ? { customCookie: cookie } : {}) };
+      } else {
+        const u = new URL(targetUrl);
+        payload = {
+          action: 'detail',
+          pwdId: u.searchParams.get('pwd_id') || '',
+          stoken: u.searchParams.get('stoken') || '',
+          pdirFid: u.searchParams.get('pdir_fid') || '0',
+          page: Number(u.searchParams.get('_page') || '1'),
+          size: Number(u.searchParams.get('_size') || '50'),
+          fetchShare: u.searchParams.get('_fetch_share') === '1',
+          ...(cookie ? { customCookie: cookie } : {}),
+        };
+      }
+      const resp = await fetchWithTimeout(
+        apiUrl('/api/quark-share'),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        },
+        timeoutMs,
+        '夸克目录请求超时',
+        false
+      );
+      if (options?.signal?.aborted) return null;
+      const text = await resp.text();
+      if (!text || !text.trim().startsWith('{')) return null;
+      return {
+        finalUrl: targetUrl,
+        status: resp.status,
+        body: text,
+      };
     }
 
     const resp = await fetchWithTimeout(

@@ -3,6 +3,7 @@ import { extractHydratedCatalogFromHtml } from './ssrHydrationCatalog.ts';
 
 export type CatalogItemSource =
   | 'pikpak-api'
+  | 'quark-api'
   | 'nuxt-data'
   | 'next-data'
   | 'json-ld'
@@ -23,6 +24,9 @@ export interface CatalogVideoItem {
   sizeBytes?: number;
   sizeLabel?: string;
   badge?: string;
+  resolutionLabel?: string;
+  folderLabel?: string;
+  includeItems?: number;
   isFolder?: boolean;
   folderId?: string;
   shareId?: string;
@@ -36,6 +40,13 @@ export interface PikPakShareTarget {
   origin: string;
 }
 
+export interface QuarkShareTarget {
+  pwdId: string;
+  pdirFid: string;
+  passcode?: string;
+  origin: string;
+}
+
 export interface CatalogBreadcrumb {
   id?: string;
   label: string;
@@ -45,8 +56,13 @@ export interface CatalogBreadcrumb {
 export interface MultiVideoCatalogMeta {
   title?: string;
   totalCount?: number;
+  totalFileCount?: number;
   previewLimitSeconds?: number;
   sourceKind?: CatalogItemSource;
+  provider?: 'pikpak' | 'quark';
+  quarkViewMode?: 'flat' | 'folder';
+  hasSubfolders?: boolean;
+  passwordRequired?: boolean;
   isStreaming: boolean;
   hasMore: boolean;
   breadcrumbs?: CatalogBreadcrumb[];
@@ -62,6 +78,9 @@ export interface CatalogFetchResponse {
 export type CatalogFetcher = (
   url: string,
   options?: {
+    method?: 'GET' | 'POST';
+    body?: string;
+    contentType?: string;
     referer?: string;
     accept?: string;
     timeoutMs?: number;
@@ -71,6 +90,7 @@ export type CatalogFetcher = (
 
 const VIDEO_EXT_RE = /\.(?:mp4|mkv|m3u8|webm|mov|avi|flv|ts|wmv|m4v|mpg|mpeg)(?:$|[?#])/i;
 const PIKPAK_SHARE_HOST_RE = /(?:^|\.)mypikpak\.com$/i;
+const QUARK_SHARE_HOST_RE = /(?:^|\.)(?:pan|drive)\.quark\.cn$/i;
 const NON_MEDIA_EXT_RE =
   /\.(?:txt|nfo|srt|ass|ssa|vtt|sub|idx|url|lnk|html?|pdf|docx?|xlsx?|zip|rar|7z|tar|gz|jpg|jpeg|png|webp|gif|bmp|svg|ico|mp3|flac|wav|aac|m4a|apk|exe|dmg)$/i;
 
@@ -204,10 +224,363 @@ export function buildPikPakShareItemUrl(
   return `${base}${prefix}/${encodeURIComponent(itemId)}`;
 }
 
+/**
+ * Parses a Quark Drive public share link such as:
+ *   pan.quark.cn/s/831c2b492c75#/list/share
+ *   https://pan.quark.cn/s/831c2b492c75?pwd=abcd
+ *   https://pan.quark.cn/s/831c2b492c75#/list/share/<pdirFid>
+ */
+export function parseQuarkShareUrl(rawUrl: string): QuarkShareTarget | null {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+  } catch {
+    return null;
+  }
+  if (!QUARK_SHARE_HOST_RE.test(parsed.hostname)) return null;
+  const segments = parsed.pathname.split('/').filter(Boolean);
+  if (segments.length < 2 || segments[0].toLowerCase() !== 's') return null;
+
+  const pwdId = decodeURIComponent(segments[1]).trim();
+  if (!pwdId || !/^[a-zA-Z0-9_-]{4,48}$/.test(pwdId)) return null;
+
+  let passcode =
+    parsed.searchParams.get('pwd')?.trim() ||
+    parsed.searchParams.get('passcode')?.trim() ||
+    parsed.searchParams.get('code')?.trim() ||
+    undefined;
+  let pdirFid = parsed.searchParams.get('pdir_fid')?.trim() || '0';
+
+  const hash = parsed.hash || '';
+  if (hash) {
+    const hashQueryIdx = hash.indexOf('?');
+    if (hashQueryIdx >= 0) {
+      const hp = new URLSearchParams(hash.slice(hashQueryIdx + 1));
+      if (!passcode) {
+        passcode = hp.get('pwd')?.trim() || hp.get('passcode')?.trim() || undefined;
+      }
+      const hashDir = hp.get('pdir_fid')?.trim();
+      if (hashDir && /^[a-zA-Z0-9_-]{1,80}$/.test(hashDir)) {
+        pdirFid = hashDir;
+      }
+    }
+    const hashPath = hashQueryIdx >= 0 ? hash.slice(0, hashQueryIdx) : hash;
+    const dirMatch = hashPath.match(/#\/list\/share\/([a-zA-Z0-9_-]{6,80})(?:[/-]|$)/i);
+    if (dirMatch?.[1]) {
+      pdirFid = dirMatch[1];
+    }
+  }
+
+  return {
+    pwdId,
+    pdirFid: pdirFid || '0',
+    ...(passcode ? { passcode } : {}),
+    origin: 'https://pan.quark.cn',
+  };
+}
+
+export function isCloudShareCatalogUrl(rawUrl: string): boolean {
+  return Boolean(parsePikPakShareUrl(rawUrl) || parseQuarkShareUrl(rawUrl));
+}
+
+export function normalizeCloudShareUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (parsePikPakShareUrl(trimmed) || parseQuarkShareUrl(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function buildQuarkShareTokenApiUrl(host = 'drive-pc.quark.cn'): string {
+  return `https://${host}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=`;
+}
+
+export function buildQuarkShareDetailApiUrl(params: {
+  pwdId: string;
+  stoken: string;
+  pdirFid?: string;
+  page?: number;
+  size?: number;
+  fetchShare?: boolean;
+  host?: string;
+}): string {
+  const host = params.host || 'drive-pc.quark.cn';
+  const qs = new URLSearchParams();
+  qs.set('pr', 'ucpro');
+  qs.set('fr', 'pc');
+  qs.set('uc_param_str', '');
+  qs.set('pwd_id', params.pwdId);
+  qs.set('stoken', params.stoken);
+  qs.set('pdir_fid', params.pdirFid || '0');
+  qs.set('force', '0');
+  qs.set('_page', String(Math.max(1, Math.floor(params.page ?? 1))));
+  qs.set('_size', String(Math.max(10, Math.min(100, Math.floor(params.size ?? 50)))));
+  qs.set('_fetch_banner', '0');
+  qs.set('_fetch_share', params.fetchShare ? '1' : '0');
+  qs.set('_fetch_total', '1');
+  qs.set('_sort', 'file_type:asc,file_name:asc');
+  return `https://${host}/1/clouddrive/share/sharepage/detail?${qs.toString()}`;
+}
+
+export function buildQuarkShareItemUrl(
+  target: QuarkShareTarget,
+  pdirFid?: string
+): string {
+  const base = `${target.origin}/s/${encodeURIComponent(target.pwdId)}`;
+  const pwdQuery = target.passcode ? `?pwd=${encodeURIComponent(target.passcode)}` : '';
+  const dirPart =
+    pdirFid && pdirFid !== '0' ? `/${encodeURIComponent(pdirFid)}` : '';
+  return `${base}${pwdQuery}#/list/share${dirPart}`;
+}
+
+export function buildQuarkShareBreadcrumbs(
+  target: QuarkShareTarget,
+  extra?: Array<{ id: string; label: string }>
+): CatalogBreadcrumb[] {
+  const crumbs: CatalogBreadcrumb[] = [
+    {
+      id: '0',
+      label: '根目录',
+      url: buildQuarkShareItemUrl(target, '0'),
+    },
+  ];
+  if (extra && extra.length > 0) {
+    for (const seg of extra) {
+      if (!seg.id || seg.id === '0') continue;
+      crumbs.push({
+        id: seg.id,
+        label: seg.label,
+        url: buildQuarkShareItemUrl(target, seg.id),
+      });
+    }
+  } else if (target.pdirFid && target.pdirFid !== '0') {
+    crumbs.push({
+      id: target.pdirFid,
+      label: '当前目录',
+      url: buildQuarkShareItemUrl(target, target.pdirFid),
+    });
+  }
+  return crumbs;
+}
+
+function mapQuarkShareError(code: number, message: string): {
+  error: string;
+  passwordRequired?: boolean;
+} {
+  const msg = (message || '').trim();
+  if (code === 41012 || code === 41010 || code === 41011 || /提取码|密码|passcode/i.test(msg)) {
+    return {
+      error: '该夸克分享链接需要提取码或提取码错误，请在下方输入后重试',
+      passwordRequired: true,
+    };
+  }
+  if (code === 41004 || /过期|expired/i.test(msg)) {
+    return { error: '该夸克分享链接已过期失效' };
+  }
+  if (code === 41003 || code === 41006 || code === 41008 || /不存在|删除|违规|取消/i.test(msg)) {
+    return { error: '该夸克分享链接已失效或被取消' };
+  }
+  if (code === 41005 || code === 14001) {
+    return { error: '夸克分享令牌失效，请点击刷新重试' };
+  }
+  return { error: msg || `夸克分享接口异常 (code=${code})` };
+}
+
+export function parseQuarkShareTokenPayload(payload: unknown): {
+  stoken?: string;
+  title?: string;
+  expiredType?: number;
+  error?: string;
+  passwordRequired?: boolean;
+} {
+  if (!payload || typeof payload !== 'object') {
+    return { error: '夸克分享响应格式异常' };
+  }
+  const obj = payload as Record<string, unknown>;
+  const code = typeof obj.code === 'number' ? obj.code : 0;
+  const message = typeof obj.message === 'string' ? obj.message : '';
+  if (code !== 0) {
+    return mapQuarkShareError(code, message);
+  }
+  const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
+  const stoken = typeof data?.stoken === 'string' ? data.stoken.trim() : '';
+  if (!stoken) {
+    return { error: '未获取到夸克分享访问令牌 (stoken)' };
+  }
+  const title = typeof data?.title === 'string' ? data.title.trim() : undefined;
+  const expiredType = typeof data?.expired_type === 'number' ? data.expired_type : undefined;
+  return {
+    stoken,
+    ...(title ? { title } : {}),
+    ...(expiredType !== undefined ? { expiredType } : {}),
+  };
+}
+
+function normalizeQuarkResolutionLabel(raw: unknown, width?: number, height?: number): string {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === '4k' || s === 'uhd' || (width && width >= 3600) || (height && height >= 2000)) {
+    return '4K';
+  }
+  if (s === '2k' || (width && width >= 2400) || (height && height >= 1350)) {
+    return '2K';
+  }
+  if (s === 'super' || s === '1080p' || s === 'fhd' || (width && width >= 1800) || (height && height >= 1000)) {
+    return '1080P';
+  }
+  if (s === 'high' || s === '720p' || (height && height >= 700)) {
+    return '720P';
+  }
+  if (s === 'normal' || s === '480p') {
+    return '480P';
+  }
+  return '';
+}
+
+export function parseQuarkShareDetailPayload(
+  payload: unknown,
+  target: QuarkShareTarget,
+  options?: { folderLabel?: string }
+): {
+  items: CatalogVideoItem[];
+  folders: CatalogVideoItem[];
+  videos: CatalogVideoItem[];
+  title?: string;
+  total?: number;
+  allFileNum?: number;
+  fileOnlyNum?: number;
+  error?: string;
+  passwordRequired?: boolean;
+} {
+  if (!payload || typeof payload !== 'object') {
+    return { items: [], folders: [], videos: [] };
+  }
+  const obj = payload as Record<string, unknown>;
+  const code = typeof obj.code === 'number' ? obj.code : 0;
+  const message = typeof obj.message === 'string' ? obj.message : '';
+  if (code !== 0) {
+    return { items: [], folders: [], videos: [], ...mapQuarkShareError(code, message) };
+  }
+
+  const data = obj.data && typeof obj.data === 'object' ? (obj.data as Record<string, unknown>) : null;
+  const shareObj =
+    data?.share && typeof data.share === 'object' ? (data.share as Record<string, unknown>) : null;
+  const shareTitle = typeof shareObj?.title === 'string' ? shareObj.title.trim() : undefined;
+  const allFileNum = parsePositiveNumber(shareObj?.all_file_num);
+  const fileOnlyNum = parsePositiveNumber(shareObj?.file_only_num);
+
+  const metaObj =
+    obj.metadata && typeof obj.metadata === 'object'
+      ? (obj.metadata as Record<string, unknown>)
+      : null;
+  const total = parsePositiveNumber(metaObj?._total ?? data?.total);
+
+  const rawList = Array.isArray(data?.list) ? data.list : [];
+  const items: CatalogVideoItem[] = [];
+  const folders: CatalogVideoItem[] = [];
+  const videos: CatalogVideoItem[] = [];
+
+  for (const raw of rawList) {
+    if (!raw || typeof raw !== 'object') continue;
+    const f = raw as Record<string, unknown>;
+    const fid = typeof f.fid === 'string' ? f.fid.trim() : '';
+    const title = typeof f.file_name === 'string' ? f.file_name.trim() : '';
+    if (!fid || !title) continue;
+
+    const isFolder = f.dir === true || f.file_type === 0;
+    const formatType = typeof f.format_type === 'string' ? f.format_type.toLowerCase() : '';
+    const objCategory = typeof f.obj_category === 'string' ? f.obj_category.toLowerCase() : '';
+    const isVideo =
+      !isFolder &&
+      (f.category === 1 ||
+        objCategory === 'video' ||
+        formatType.startsWith('video/') ||
+        VIDEO_EXT_RE.test(title));
+
+    if (!isFolder && !isVideo && NON_MEDIA_EXT_RE.test(title)) {
+      continue;
+    }
+
+    const sizeBytes = parsePositiveNumber(f.size);
+    const durationSeconds = parsePositiveNumber(f.duration);
+    const width = parsePositiveNumber(f.video_width);
+    const height = parsePositiveNumber(f.video_height);
+    const includeItems = isFolder ? parsePositiveNumber(f.include_items) : undefined;
+    const resolutionLabel = isVideo
+      ? normalizeQuarkResolutionLabel(f.video_max_resolution, width, height)
+      : '';
+
+    // NOTE: Quark `preview_url` in share detail is a WebP preview IMAGE, not a playable video stream!
+    const posterCandidates = [
+      typeof f.big_thumbnail === 'string' ? f.big_thumbnail.trim() : '',
+      typeof f.preview_url === 'string' ? f.preview_url.trim() : '',
+      typeof f.thumbnail === 'string' ? f.thumbnail.trim() : '',
+    ].filter((u) => /^https?:\/\//i.test(u));
+    const posterUrl = posterCandidates[0] || '';
+    const posterFallbacks = posterCandidates.slice(1).filter((u) => u !== posterUrl);
+
+    const sizeLabel = formatCatalogSize(sizeBytes);
+    const durationLabel = formatCatalogDuration(durationSeconds);
+    const extMatch = !isFolder ? title.match(/\.([a-z0-9]{2,5})$/i) : null;
+    const extLabel = extMatch ? extMatch[1].toUpperCase() : '';
+
+    const badgeParts: string[] = [];
+    if (isFolder) {
+      badgeParts.push(includeItems ? `含 ${includeItems} 项` : '目录');
+    } else {
+      if (resolutionLabel) badgeParts.push(resolutionLabel);
+      if (extLabel) badgeParts.push(extLabel);
+      if (sizeLabel) badgeParts.push(sizeLabel);
+    }
+
+    const item: CatalogVideoItem = {
+      id: fid,
+      title,
+      detailUrl: isFolder
+        ? buildQuarkShareItemUrl(target, fid)
+        : buildQuarkShareItemUrl(target, typeof f.pdir_fid === 'string' ? f.pdir_fid : target.pdirFid),
+      ...(posterUrl ? { posterUrl } : {}),
+      ...(posterFallbacks.length > 0 ? { posterFallbacks } : {}),
+      ...(durationSeconds ? { durationSeconds } : {}),
+      ...(durationLabel ? { durationLabel } : {}),
+      ...(sizeBytes ? { sizeBytes } : {}),
+      ...(sizeLabel ? { sizeLabel } : {}),
+      ...(resolutionLabel ? { resolutionLabel } : {}),
+      ...(options?.folderLabel ? { folderLabel: options.folderLabel } : {}),
+      ...(includeItems ? { includeItems } : {}),
+      badge: badgeParts.join(' · ') || (isFolder ? '目录' : '视频'),
+      isFolder,
+      ...(isFolder ? { folderId: fid } : {}),
+      shareId: target.pwdId,
+      source: 'quark-api',
+    };
+
+    items.push(item);
+    if (isFolder) {
+      folders.push(item);
+    } else {
+      videos.push(item);
+    }
+  }
+
+  return {
+    items: dedupeCatalogItems(items),
+    folders: dedupeCatalogItems(folders),
+    videos: dedupeCatalogItems(videos),
+    ...(shareTitle ? { title: shareTitle } : {}),
+    ...(total ? { total: Math.floor(total) } : {}),
+    ...(allFileNum ? { allFileNum: Math.floor(allFileNum) } : {}),
+    ...(fileOnlyNum ? { fileOnlyNum: Math.floor(fileOnlyNum) } : {}),
+  };
+}
+
 export function isLikelyMultiVideoListingUrl(rawUrl: string): boolean {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) return false;
-  if (parsePikPakShareUrl(trimmed)) return true;
+  if (parsePikPakShareUrl(trimmed) || parseQuarkShareUrl(trimmed)) return true;
   try {
     const u = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
     const p = u.pathname.toLowerCase();
@@ -529,9 +902,46 @@ function emitInProgressiveChunks(
   }
 }
 
+async function fetchQuarkApiJsonWithHostFallback(
+  fetcher: CatalogFetcher,
+  buildUrl: (host: string) => string,
+  options: {
+    method?: 'GET' | 'POST';
+    body?: string;
+    referer: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+  }
+): Promise<unknown | null> {
+  const hosts = ['drive-pc.quark.cn', 'drive-h.quark.cn'];
+  for (const host of hosts) {
+    if (options.signal?.aborted) return null;
+    try {
+      const res = await fetcher(buildUrl(host), {
+        method: options.method || 'GET',
+        body: options.body,
+        contentType: options.method === 'POST' ? 'application/json' : undefined,
+        referer: options.referer,
+        accept: 'application/json, text/plain, */*',
+        timeoutMs: options.timeoutMs ?? 10000,
+        signal: options.signal,
+      });
+      if (!res || !res.body?.trim()) continue;
+      // Quark API returns structured JSON even on business errors (400/401/404 with code field)
+      const parsed = JSON.parse(res.body);
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
+      }
+    } catch {
+      // try next Quark host
+    }
+  }
+  return null;
+}
+
 /**
- * Progressively discovers and streams multi-video listings (PikPak shared folders via
- * paginated public share API with SSR/DOM fallback, plus general video homepages/lists).
+ * Progressively discovers and streams multi-video listings (PikPak & Quark shared folders
+ * via public share APIs with SSR/DOM fallback, plus general video homepages/lists).
  */
 export async function streamMultiVideoCatalog(
   pageUrl: string,
@@ -541,19 +951,41 @@ export async function streamMultiVideoCatalog(
     onBrowserHtmlFallback?: (url: string) => Promise<{ html: string; finalUrl?: string } | null>;
     maxApiPages?: number;
     maxItems?: number;
+    passcode?: string;
+    quarkMode?: 'auto' | 'folder' | 'flat';
+    quarkFolderLabel?: string;
     signal?: AbortSignal;
   }
 ): Promise<{ items: CatalogVideoItem[]; meta: MultiVideoCatalogMeta }> {
   const { onBatch, onBrowserHtmlFallback, signal } = options;
   const maxApiPages = Math.max(1, Math.min(8, options.maxApiPages ?? 5));
   const maxItems = Math.max(20, Math.min(600, options.maxItems ?? 500));
-  const shareTarget = parsePikPakShareUrl(pageUrl);
-  const breadcrumbs = shareTarget ? buildPikPakShareBreadcrumbs(shareTarget) : undefined;
+  const normalizedPageUrl = normalizeCloudShareUrl(pageUrl);
+  const shareTarget = parsePikPakShareUrl(normalizedPageUrl);
+  const quarkTargetRaw = !shareTarget ? parseQuarkShareUrl(normalizedPageUrl) : null;
+  const quarkTarget: QuarkShareTarget | null = quarkTargetRaw
+    ? {
+        ...quarkTargetRaw,
+        ...(options.passcode?.trim() ? { passcode: options.passcode.trim() } : {}),
+      }
+    : null;
+  const isAnyCloudShare = Boolean(shareTarget || quarkTarget);
+  const breadcrumbs = shareTarget
+    ? buildPikPakShareBreadcrumbs(shareTarget)
+    : quarkTarget
+      ? buildQuarkShareBreadcrumbs(
+          quarkTarget,
+          quarkTarget.pdirFid !== '0' && options.quarkFolderLabel
+            ? [{ id: quarkTarget.pdirFid, label: options.quarkFolderLabel }]
+            : undefined
+        )
+      : undefined;
 
   let collected: CatalogVideoItem[] = [];
   let lastMeta: MultiVideoCatalogMeta = {
     isStreaming: false,
     hasMore: false,
+    ...(shareTarget ? { provider: 'pikpak' as const } : quarkTarget ? { provider: 'quark' as const } : {}),
     ...(breadcrumbs ? { breadcrumbs } : {}),
   };
 
@@ -564,11 +996,12 @@ export async function streamMultiVideoCatalog(
     onBatch(items, meta);
   };
 
-  // Strategy 1: PikPak public share detail API with streaming page-by-page emission
+  // Strategy 1A: PikPak public share detail API with streaming page-by-page emission
   if (shareTarget) {
     emit([], {
       title: 'PikPak 共享目录',
       sourceKind: 'pikpak-api',
+      provider: 'pikpak',
       isStreaming: true,
       hasMore: true,
       breadcrumbs,
@@ -614,6 +1047,7 @@ export async function streamMultiVideoCatalog(
             title: 'PikPak 共享目录',
             ...(totalCount ? { totalCount } : {}),
             sourceKind: 'pikpak-api',
+            provider: 'pikpak',
             isStreaming: hasMore,
             hasMore,
             breadcrumbs,
@@ -640,27 +1074,338 @@ export async function streamMultiVideoCatalog(
     }
   }
 
+  // Strategy 1B: Quark Drive public share API (POST token -> GET detail + smart single-folder unwrap + flat video streaming)
+  if (quarkTarget) {
+    const shareReferer = `${quarkTarget.origin}/s/${encodeURIComponent(quarkTarget.pwdId)}`;
+    emit([], {
+      title: '夸克网盘分享',
+      sourceKind: 'quark-api',
+      provider: 'quark',
+      isStreaming: true,
+      hasMore: true,
+      breadcrumbs,
+    });
+
+    const tokenPayload = await fetchQuarkApiJsonWithHostFallback(
+      fetcher,
+      (host) => buildQuarkShareTokenApiUrl(host),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          pwd_id: quarkTarget.pwdId,
+          passcode: quarkTarget.passcode || '',
+        }),
+        referer: shareReferer,
+        timeoutMs: 10000,
+        signal,
+      }
+    );
+
+    if (signal?.aborted) return { items: collected, meta: { ...lastMeta, isStreaming: false } };
+
+    const tokenData = parseQuarkShareTokenPayload(tokenPayload);
+    if (tokenData.stoken) {
+      const stoken = tokenData.stoken;
+      let shareTitle = tokenData.title || '夸克网盘分享';
+      let currentBreadcrumbs = breadcrumbs || buildQuarkShareBreadcrumbs(quarkTarget);
+      let activeDirFid = quarkTarget.pdirFid || '0';
+      let allFileNum: number | undefined;
+      let fileOnlyNum: number | undefined;
+
+      const fetchDirPages = async (
+        pdirFid: string,
+        folderLabel?: string,
+        includeShareMeta = false
+      ): Promise<{
+        items: CatalogVideoItem[];
+        folders: CatalogVideoItem[];
+        videos: CatalogVideoItem[];
+        title?: string;
+        allFileNum?: number;
+        fileOnlyNum?: number;
+        error?: string;
+        passwordRequired?: boolean;
+      }> => {
+        const dirItems: CatalogVideoItem[] = [];
+        const dirFolders: CatalogVideoItem[] = [];
+        const dirVideos: CatalogVideoItem[] = [];
+        let titleOut: string | undefined;
+        let allNumOut: number | undefined;
+        let fileNumOut: number | undefined;
+        const pageSize = 50;
+
+        for (let page = 1; page <= maxApiPages; page++) {
+          if (signal?.aborted) break;
+          const payload = await fetchQuarkApiJsonWithHostFallback(
+            fetcher,
+            (host) =>
+              buildQuarkShareDetailApiUrl({
+                host,
+                pwdId: quarkTarget.pwdId,
+                stoken,
+                pdirFid,
+                page,
+                size: pageSize,
+                fetchShare: includeShareMeta && page === 1,
+              }),
+            {
+              method: 'GET',
+              referer: shareReferer,
+              timeoutMs: 10000,
+              signal,
+            }
+          );
+          if (!payload) break;
+          const parsed = parseQuarkShareDetailPayload(payload, quarkTarget, { folderLabel });
+          if (parsed.error) {
+            return {
+              items: dirItems,
+              folders: dirFolders,
+              videos: dirVideos,
+              error: parsed.error,
+              passwordRequired: parsed.passwordRequired,
+            };
+          }
+          if (parsed.title) titleOut = parsed.title;
+          if (parsed.allFileNum) allNumOut = parsed.allFileNum;
+          if (parsed.fileOnlyNum) fileNumOut = parsed.fileOnlyNum;
+          dirItems.push(...parsed.items);
+          dirFolders.push(...parsed.folders);
+          dirVideos.push(...parsed.videos);
+          if (parsed.items.length < pageSize) break;
+          if (parsed.total && page * pageSize >= parsed.total) break;
+        }
+
+        return {
+          items: dedupeCatalogItems(dirItems),
+          folders: dedupeCatalogItems(dirFolders),
+          videos: dedupeCatalogItems(dirVideos),
+          ...(titleOut ? { title: titleOut } : {}),
+          ...(allNumOut ? { allFileNum: allNumOut } : {}),
+          ...(fileNumOut ? { fileOnlyNum: fileNumOut } : {}),
+        };
+      };
+
+      let curDir = await fetchDirPages(
+        activeDirFid,
+        activeDirFid !== '0' ? options.quarkFolderLabel : undefined,
+        true
+      );
+      if (curDir.title) shareTitle = curDir.title;
+      if (curDir.allFileNum) allFileNum = curDir.allFileNum;
+      if (curDir.fileOnlyNum) fileOnlyNum = curDir.fileOnlyNum;
+
+      if (curDir.error && curDir.items.length === 0) {
+        const errMeta: MultiVideoCatalogMeta = {
+          title: shareTitle,
+          sourceKind: 'quark-api',
+          provider: 'quark',
+          isStreaming: false,
+          hasMore: false,
+          breadcrumbs: currentBreadcrumbs,
+          error: curDir.error,
+          ...(curDir.passwordRequired ? { passwordRequired: true } : {}),
+        };
+        emit([], errMeta);
+        return { items: [], meta: errMeta };
+      }
+
+      const requestedMode = options.quarkMode || 'auto';
+      const hasSubfolders = curDir.folders.length > 0;
+
+      // Smart single-folder auto-unwrap at share root (e.g. `pan.quark.cn/s/831c2b492c75` -> `F 复仇者联盟`)
+      if (
+        activeDirFid === '0' &&
+        curDir.folders.length === 1 &&
+        curDir.videos.length === 0 &&
+        requestedMode !== 'folder' &&
+        !signal?.aborted
+      ) {
+        const wrapper = curDir.folders[0];
+        activeDirFid = wrapper.id;
+        currentBreadcrumbs = buildQuarkShareBreadcrumbs(quarkTarget, [
+          { id: wrapper.id, label: wrapper.title },
+        ]);
+        const inner = await fetchDirPages(wrapper.id, wrapper.title, false);
+        if (inner.items.length > 0) {
+          curDir = inner;
+        }
+      }
+
+      const shouldFlatWalk =
+        (requestedMode === 'flat' ||
+          (requestedMode === 'auto' &&
+            curDir.folders.length > 0 &&
+            curDir.videos.length === 0 &&
+            (!allFileNum || allFileNum <= 80))) &&
+        curDir.folders.length > 0;
+
+      if (!shouldFlatWalk) {
+        const finalMeta: MultiVideoCatalogMeta = {
+          title: shareTitle,
+          ...(fileOnlyNum ? { totalFileCount: fileOnlyNum } : {}),
+          totalCount: curDir.items.length,
+          sourceKind: 'quark-api',
+          provider: 'quark',
+          quarkViewMode: 'folder',
+          hasSubfolders: hasSubfolders || curDir.folders.length > 0,
+          isStreaming: false,
+          hasMore: false,
+          breadcrumbs: currentBreadcrumbs,
+          ...(curDir.items.length === 0 ? { error: '该目录暂未发现视频或子文件夹' } : {}),
+        };
+        emit(curDir.items.slice(0, maxItems), finalMeta);
+        return { items: curDir.items.slice(0, maxItems), meta: finalMeta };
+      }
+
+      // Recursive flat streaming of all videos inside subfolders (concurrency=2, bounded)
+      const queue: Array<{ fid: string; label: string; depth: number }> = curDir.folders.map(
+        (folder) => ({
+          fid: folder.id,
+          label: folder.title,
+          depth: 1,
+        })
+      );
+      const visited = new Set<string>([activeDirFid]);
+      let flatVideos: CatalogVideoItem[] = [...curDir.videos];
+      let scannedFolders = 0;
+      const MAX_FOLDERS = 24;
+      const MAX_DEPTH = 4;
+
+      if (flatVideos.length > 0) {
+        emit(flatVideos.slice(0, maxItems), {
+          title: shareTitle,
+          ...(fileOnlyNum ? { totalCount: fileOnlyNum, totalFileCount: fileOnlyNum } : {}),
+          sourceKind: 'quark-api',
+          provider: 'quark',
+          quarkViewMode: 'flat',
+          hasSubfolders: true,
+          isStreaming: true,
+          hasMore: true,
+          breadcrumbs: currentBreadcrumbs,
+        });
+      }
+
+      const worker = async () => {
+        while (
+          queue.length > 0 &&
+          scannedFolders < MAX_FOLDERS &&
+          flatVideos.length < maxItems &&
+          !signal?.aborted
+        ) {
+          const next = queue.shift();
+          if (!next || visited.has(next.fid)) continue;
+          visited.add(next.fid);
+          scannedFolders++;
+          const sub = await fetchDirPages(next.fid, next.label, false);
+          if (signal?.aborted) break;
+          if (sub.videos.length > 0) {
+            flatVideos = dedupeCatalogItems([...flatVideos, ...sub.videos]).slice(0, maxItems);
+            emit(flatVideos, {
+              title: shareTitle,
+              ...(fileOnlyNum ? { totalCount: Math.max(fileOnlyNum, flatVideos.length), totalFileCount: fileOnlyNum } : { totalCount: flatVideos.length }),
+              sourceKind: 'quark-api',
+              provider: 'quark',
+              quarkViewMode: 'flat',
+              hasSubfolders: true,
+              isStreaming: queue.length > 0 && scannedFolders < MAX_FOLDERS,
+              hasMore: queue.length > 0 && scannedFolders < MAX_FOLDERS,
+              breadcrumbs: currentBreadcrumbs,
+            });
+          }
+          if (next.depth < MAX_DEPTH) {
+            for (const nestedDir of sub.folders) {
+              if (!visited.has(nestedDir.id) && queue.length + scannedFolders < MAX_FOLDERS) {
+                queue.push({
+                  fid: nestedDir.id,
+                  label: nestedDir.title,
+                  depth: next.depth + 1,
+                });
+              }
+            }
+          }
+        }
+      };
+
+      await Promise.all([worker(), worker()]);
+
+      if (flatVideos.length > 0) {
+        const doneMeta: MultiVideoCatalogMeta = {
+          title: shareTitle,
+          totalCount: fileOnlyNum ? Math.max(fileOnlyNum, flatVideos.length) : flatVideos.length,
+          ...(fileOnlyNum ? { totalFileCount: fileOnlyNum } : {}),
+          sourceKind: 'quark-api',
+          provider: 'quark',
+          quarkViewMode: 'flat',
+          hasSubfolders: true,
+          isStreaming: false,
+          hasMore: false,
+          breadcrumbs: currentBreadcrumbs,
+        };
+        emit(flatVideos, doneMeta);
+        return { items: flatVideos, meta: doneMeta };
+      }
+
+      // If no videos were found in recursive walk, fall back to showing folder entries cleanly
+      if (curDir.items.length > 0) {
+        const fallbackMeta: MultiVideoCatalogMeta = {
+          title: shareTitle,
+          totalCount: curDir.items.length,
+          sourceKind: 'quark-api',
+          provider: 'quark',
+          quarkViewMode: 'folder',
+          hasSubfolders: true,
+          isStreaming: false,
+          hasMore: false,
+          breadcrumbs: currentBreadcrumbs,
+        };
+        emit(curDir.items.slice(0, maxItems), fallbackMeta);
+        return { items: curDir.items.slice(0, maxItems), meta: fallbackMeta };
+      }
+    } else if (tokenData.error) {
+      const errMeta: MultiVideoCatalogMeta = {
+        title: '夸克网盘分享',
+        sourceKind: 'quark-api',
+        provider: 'quark',
+        isStreaming: false,
+        hasMore: false,
+        breadcrumbs,
+        error: tokenData.error,
+        ...(tokenData.passwordRequired ? { passwordRequired: true } : {}),
+      };
+      emit([], errMeta);
+      return { items: [], meta: errMeta };
+    }
+  }
+
   // Strategy 2: Fetch page HTML (supports Nuxt 3 __NUXT_DATA__, Next.js, JSON-LD, SPA DOM, & homepage cards)
   if (!signal?.aborted) {
     try {
-      const res = await fetcher(pageUrl, {
-        referer: pageUrl,
+      const res = await fetcher(normalizedPageUrl, {
+        referer: normalizedPageUrl,
         accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         timeoutMs: 12000,
         signal,
       });
       if (res && res.body?.trim()) {
-        const parsed = extractMultiVideoCatalogFromHtml(res.body, res.finalUrl || pageUrl, {
+        const parsed = extractMultiVideoCatalogFromHtml(res.body, res.finalUrl || normalizedPageUrl, {
           maxItems,
         });
-        if (parsed.items.length >= 2) {
+        if (parsed.items.length >= (isAnyCloudShare ? 1 : 2)) {
           emitInProgressiveChunks(
             parsed.items,
             {
-              ...(parsed.title ? { title: parsed.title } : shareTarget ? { title: 'PikPak 共享目录' } : {}),
+              ...(parsed.title
+                ? { title: parsed.title }
+                : shareTarget
+                  ? { title: 'PikPak 共享目录' }
+                  : quarkTarget
+                    ? { title: '夸克网盘分享' }
+                    : {}),
               ...(parsed.totalCount ? { totalCount: parsed.totalCount } : {}),
               ...(parsed.previewLimitSeconds ? { previewLimitSeconds: parsed.previewLimitSeconds } : {}),
               sourceKind: parsed.sourceKind,
+              ...(shareTarget ? { provider: 'pikpak' as const } : quarkTarget ? { provider: 'quark' as const } : {}),
               ...(breadcrumbs ? { breadcrumbs } : {}),
             },
             emit,
@@ -677,19 +1422,26 @@ export async function streamMultiVideoCatalog(
   // Strategy 3: Native WebView rendered DOM fallback (for JS-rendered SPAs / Cloudflare-gated listings)
   if (!signal?.aborted && onBrowserHtmlFallback) {
     try {
-      const rendered = await onBrowserHtmlFallback(pageUrl);
+      const rendered = await onBrowserHtmlFallback(normalizedPageUrl);
       if (rendered?.html?.trim()) {
-        const parsed = extractMultiVideoCatalogFromHtml(rendered.html, rendered.finalUrl || pageUrl, {
+        const parsed = extractMultiVideoCatalogFromHtml(rendered.html, rendered.finalUrl || normalizedPageUrl, {
           maxItems,
         });
-        if (parsed.items.length >= 2) {
+        if (parsed.items.length >= (isAnyCloudShare ? 1 : 2)) {
           emitInProgressiveChunks(
             parsed.items,
             {
-              ...(parsed.title ? { title: parsed.title } : shareTarget ? { title: 'PikPak 共享目录' } : {}),
+              ...(parsed.title
+                ? { title: parsed.title }
+                : shareTarget
+                  ? { title: 'PikPak 共享目录' }
+                  : quarkTarget
+                    ? { title: '夸克网盘分享' }
+                    : {}),
               ...(parsed.totalCount ? { totalCount: parsed.totalCount } : {}),
               ...(parsed.previewLimitSeconds ? { previewLimitSeconds: parsed.previewLimitSeconds } : {}),
               sourceKind: parsed.sourceKind,
+              ...(shareTarget ? { provider: 'pikpak' as const } : quarkTarget ? { provider: 'quark' as const } : {}),
               ...(breadcrumbs ? { breadcrumbs } : {}),
             },
             emit,
@@ -707,11 +1459,11 @@ export async function streamMultiVideoCatalog(
     ...lastMeta,
     isStreaming: false,
     hasMore: false,
-    ...(shareTarget && !lastMeta.error
+    ...(isAnyCloudShare && !lastMeta.error
       ? { error: '暂未直接解析到目录列表，可尝试点击上方「内置浏览器打开」载入后抓流' }
       : {}),
   };
-  if (shareTarget || collected.length > 0) {
+  if (isAnyCloudShare || collected.length > 0) {
     emit(collected, finalMeta);
   }
   return { items: collected, meta: finalMeta };

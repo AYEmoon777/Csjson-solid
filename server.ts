@@ -2082,6 +2082,90 @@ async function createServer(): Promise<void> {
     }
   });
 
+  app.post('/api/quark-share', async (req, res) => {
+    const action = req.body?.action === 'detail' ? 'detail' : req.body?.action === 'token' ? 'token' : '';
+    const pwdId = typeof req.body?.pwdId === 'string' ? req.body.pwdId.trim() : '';
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode.trim().slice(0, 16) : '';
+    const stoken = typeof req.body?.stoken === 'string' ? req.body.stoken.trim() : '';
+    const pdirFid = typeof req.body?.pdirFid === 'string' ? req.body.pdirFid.trim() : '0';
+    const pageRaw = Number(req.body?.page);
+    const sizeRaw = Number(req.body?.size);
+    const page = Number.isFinite(pageRaw) ? Math.max(1, Math.min(20, Math.floor(pageRaw))) : 1;
+    const size = Number.isFinite(sizeRaw) ? Math.max(10, Math.min(100, Math.floor(sizeRaw))) : 50;
+    const fetchShare = Boolean(req.body?.fetchShare);
+    const customCookie =
+      typeof req.body?.customCookie === 'string' ? req.body.customCookie.trim().slice(0, 4096) : '';
+
+    if (!action || !/^[a-zA-Z0-9_-]{4,48}$/.test(pwdId)) {
+      res.status(400).json({ error: '夸克分享参数无效' });
+      return;
+    }
+    if (action === 'detail' && (!stoken || stoken.length > 512 || !/^[a-zA-Z0-9_-]{1,80}$/.test(pdirFid))) {
+      res.status(400).json({ error: '夸克目录参数无效' });
+      return;
+    }
+
+    const hosts = ['drive-pc.quark.cn', 'drive-h.quark.cn'];
+    const headers: Record<string, string> = {
+      Referer: `https://pan.quark.cn/s/${encodeURIComponent(pwdId)}`,
+      Origin: 'https://pan.quark.cn',
+      Accept: 'application/json, text/plain, */*',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      ...(customCookie ? { Cookie: customCookie } : {}),
+    };
+
+    let lastError = '夸克分享接口请求失败';
+    for (const host of hosts) {
+      try {
+        let targetUrl: string;
+        let init: RequestInit;
+        if (action === 'token') {
+          targetUrl = `https://${host}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=`;
+          init = {
+            method: 'POST',
+            headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pwd_id: pwdId, passcode }),
+            signal: AbortSignal.timeout(10000),
+          };
+        } else {
+          const qs = new URLSearchParams({
+            pr: 'ucpro',
+            fr: 'pc',
+            uc_param_str: '',
+            pwd_id: pwdId,
+            stoken,
+            pdir_fid: pdirFid,
+            force: '0',
+            _page: String(page),
+            _size: String(size),
+            _fetch_banner: '0',
+            _fetch_share: fetchShare ? '1' : '0',
+            _fetch_total: '1',
+            _sort: 'file_type:asc,file_name:asc',
+          });
+          targetUrl = `https://${host}/1/clouddrive/share/sharepage/detail?${qs.toString()}`;
+          init = {
+            method: 'GET',
+            headers,
+            signal: AbortSignal.timeout(10000),
+          };
+        }
+        const upstream = await fetch(targetUrl, init);
+        const text = await upstream.text();
+        if (text && text.trim().startsWith('{')) {
+          res.status(200).type('application/json').send(text);
+          return;
+        }
+        lastError = `HTTP ${upstream.status}`;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : '网络请求超时';
+      }
+    }
+
+    res.status(502).json({ error: lastError });
+  });
+
   app.post('/api/extract', async (req, res) => {
     const rawUrls = req.body?.urls;
     const includeDetailProbe = Boolean(req.body?.includeDetailProbe);

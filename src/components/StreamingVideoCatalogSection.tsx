@@ -68,6 +68,7 @@ function readInitialPageSize(): number {
 
 const SOURCE_LABEL_MAP: Record<NonNullable<MultiVideoCatalogMeta['sourceKind']>, string> = {
   'pikpak-api': '目录直拉',
+  'quark-api': '夸克直拉',
   'nuxt-data': 'SSR 数据',
   'next-data': 'Next 数据',
   'json-ld': '结构化列表',
@@ -210,6 +211,11 @@ function CatalogPreloadItem({
                 {item.sizeLabel && !item.badge?.includes(item.sizeLabel) && (
                   <span className="font-mono text-slate-500">{item.sizeLabel}</span>
                 )}
+                {item.folderLabel && !item.isFolder && (
+                  <span className="truncate max-w-[140px] rounded bg-sky-50 border border-sky-200/70 px-1 py-px text-sky-700">
+                    {item.folderLabel}
+                  </span>
+                )}
                 {item.streamUrl && (
                   <span className="rounded bg-emerald-50 border border-emerald-200/70 px-1 py-px text-emerald-700 font-medium">
                     含直链
@@ -287,10 +293,18 @@ function CatalogPreloadItem({
               ? 'bg-amber-600/90 text-white'
               : item.streamUrl
                 ? 'bg-emerald-600/90 text-white'
-                : 'bg-slate-900/70 text-white'
+                : item.resolutionLabel
+                  ? 'bg-indigo-600/90 text-white'
+                  : 'bg-slate-900/70 text-white'
           }`}
         >
-          {item.isFolder ? '目录' : item.streamUrl ? '直链' : `#${index + 1}`}
+          {item.isFolder
+            ? item.includeItems
+              ? `目录·${item.includeItems}`
+              : '目录'
+            : item.streamUrl
+              ? '直链'
+              : item.resolutionLabel || `#${index + 1}`}
         </span>
 
         {item.durationLabel && (
@@ -306,9 +320,13 @@ function CatalogPreloadItem({
             <div className="line-clamp-2 min-h-[2.05rem] text-[11px] font-medium leading-[1.35] text-slate-900 break-words">
               {item.title}
             </div>
-            {(item.badge || item.sizeLabel) && (
+            {(item.badge || item.sizeLabel || item.folderLabel) && (
               <div className="mt-auto flex items-center justify-between gap-1 text-[9.5px] text-slate-500">
-                <span className="truncate">{item.badge || item.sizeLabel}</span>
+                <span className="truncate">
+                  {item.folderLabel && !item.isFolder
+                    ? `${item.folderLabel}${item.sizeLabel ? ` · ${item.sizeLabel}` : ''}`
+                    : item.badge || item.sizeLabel}
+                </span>
                 {isSelected && (
                   <span className="shrink-0 font-semibold text-blue-700">已选</span>
                 )}
@@ -344,6 +362,8 @@ interface StreamingVideoCatalogSectionProps {
   onSelectVideo: (item: CatalogVideoItem) => void;
   onOpenFolder?: (item: CatalogVideoItem) => void;
   onNavigateBreadcrumb?: (crumb: CatalogBreadcrumb) => void;
+  onSwitchQuarkMode?: (mode: 'flat' | 'folder') => void;
+  onSubmitPasscode?: (passcode: string) => void;
   onRefresh?: () => void;
   onUrlResolved?: (detailUrl: string, workingUrl: string) => void;
 }
@@ -381,6 +401,8 @@ export function StreamingVideoCatalogSection({
   onSelectVideo,
   onOpenFolder,
   onNavigateBreadcrumb,
+  onSwitchQuarkMode,
+  onSubmitPasscode,
   onRefresh,
   onUrlResolved,
 }: StreamingVideoCatalogSectionProps) {
@@ -390,13 +412,15 @@ export function StreamingVideoCatalogSection({
   const [page, setPage] = useState<number>(1);
   const [collapsed, setCollapsed] = useState<boolean>(false);
   const [filterText, setFilterText] = useState<string>('');
+  const [passcodeInput, setPasscodeInput] = useState<string>('');
   const [kwCategory, setKwCategory] = useState<'all' | CatalogKeywordCategory>('all');
   const [kwLang, setKwLang] = useState<'all' | CatalogKeywordLang>('all');
   const [kwBatchIndex, setKwBatchIndex] = useState<number>(0);
   const [showKwManager, setShowKwManager] = useState<boolean>(false);
 
+  const isCloudShare = meta?.provider === 'quark' || meta?.provider === 'pikpak';
   const shouldRender = Boolean(
-    meta && (meta.isStreaming || items.length >= 2 || meta.error)
+    meta && (meta.isStreaming || items.length >= (isCloudShare ? 1 : 2) || meta.error)
   );
 
   // Auto-expand when a new multi-video stream begins
@@ -411,7 +435,7 @@ export function StreamingVideoCatalogSection({
     if (!q) return items;
     const compactQ = q.replace(/[\s\-_.:]+/g, '');
     return items.filter((item) => {
-      const hay = `${item.title} ${item.badge || ''}`.toLowerCase();
+      const hay = `${item.title} ${item.badge || ''} ${item.folderLabel || ''} ${item.resolutionLabel || ''}`.toLowerCase();
       if (hay.includes(q)) return true;
       if (compactQ.length >= 2 && hay.replace(/[\s\-_.:]+/g, '').includes(compactQ)) {
         return true;
@@ -586,6 +610,44 @@ export function StreamingVideoCatalogSection({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {/* Quark Flat Videos vs Folder Browser Toggle */}
+          {meta.provider === 'quark' && meta.hasSubfolders && onSwitchQuarkMode && (
+            <div
+              role="group"
+              aria-label="切换全部视频或按目录浏览"
+              className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5"
+            >
+              <button
+                type="button"
+                data-testid="catalog-quark-flat-btn"
+                disabled={meta.isStreaming}
+                aria-pressed={meta.quarkViewMode === 'flat'}
+                onClick={() => onSwitchQuarkMode('flat')}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                  meta.quarkViewMode === 'flat'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                全部视频
+              </button>
+              <button
+                type="button"
+                data-testid="catalog-quark-folder-btn"
+                disabled={meta.isStreaming}
+                aria-pressed={meta.quarkViewMode === 'folder'}
+                onClick={() => onSwitchQuarkMode('folder')}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium transition-colors disabled:opacity-50 ${
+                  meta.quarkViewMode === 'folder'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                按目录
+              </button>
+            </div>
+          )}
+
           {/* Dual View Toggle */}
           <div
             role="group"
@@ -870,10 +932,35 @@ export function StreamingVideoCatalogSection({
             </div>
           )}
 
-          {/* Error banner when directory failed to load */}
+          {/* Error banner when directory failed to load (with inline passcode unlock for Quark shares) */}
           {meta.error && items.length === 0 && !meta.isStreaming && (
-            <div className="rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-800">
-              {meta.error}
+            <div className="rounded-md border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-800 space-y-2">
+              <div>{meta.error}</div>
+              {meta.passwordRequired && onSubmitPasscode && (
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={passcodeInput}
+                    onChange={(e) => setPasscodeInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && passcodeInput.trim()) {
+                        onSubmitPasscode(passcodeInput.trim());
+                      }
+                    }}
+                    placeholder="输入 4 位提取码"
+                    aria-label="夸克分享提取码"
+                    className="h-7 w-36 rounded border border-amber-300 bg-white px-2 text-[11px] text-slate-900 font-mono focus:border-blue-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={!passcodeInput.trim()}
+                    onClick={() => onSubmitPasscode(passcodeInput.trim())}
+                    className="h-7 rounded bg-amber-600 px-2.5 text-[11px] font-medium text-white hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    解锁目录
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

@@ -8,10 +8,15 @@ import {
   extractMultiVideoCatalogFromHtml,
   formatCatalogDuration,
   formatCatalogSize,
+  isCloudShareCatalogUrl,
   isLikelyMultiVideoListingUrl,
+  normalizeCloudShareUrl,
   paginateCatalogItems,
   parsePikPakShareApiPayload,
   parsePikPakShareUrl,
+  parseQuarkShareDetailPayload,
+  parseQuarkShareTokenPayload,
+  parseQuarkShareUrl,
   streamMultiVideoCatalog,
   type CatalogVideoItem,
   type MultiVideoCatalogMeta,
@@ -246,3 +251,224 @@ test('streamMultiVideoCatalog streams paginated PikPak API results progressively
   assert.equal(fallbackResult.items.length, 2);
   assert.equal(fallbackResult.meta.sourceKind, 'html-cards');
 });
+
+test('parseQuarkShareUrl parses bare share links, hash routes, folder ids, and passcodes', () => {
+  const bare = parseQuarkShareUrl('pan.quark.cn/s/831c2b492c75#/list/share');
+  assert.ok(bare);
+  assert.equal(bare.pwdId, '831c2b492c75');
+  assert.equal(bare.pdirFid, '0');
+  assert.equal(bare.origin, 'https://pan.quark.cn');
+
+  assert.equal(
+    normalizeCloudShareUrl('pan.quark.cn/s/831c2b492c75#/list/share'),
+    'https://pan.quark.cn/s/831c2b492c75#/list/share'
+  );
+  assert.equal(isCloudShareCatalogUrl('pan.quark.cn/s/831c2b492c75#/list/share'), true);
+  assert.equal(isLikelyMultiVideoListingUrl('pan.quark.cn/s/831c2b492c75#/list/share'), true);
+
+  const nested = parseQuarkShareUrl(
+    'https://pan.quark.cn/s/831c2b492c75?pwd=Ab12#/list/share/4d720f587eb94286b5ccba64f94fa120'
+  );
+  assert.ok(nested);
+  assert.equal(nested.passcode, 'Ab12');
+  assert.equal(nested.pdirFid, '4d720f587eb94286b5ccba64f94fa120');
+
+  assert.equal(parseQuarkShareUrl('https://pan.baidu.com/s/12345'), null);
+});
+
+test('parseQuarkShareDetailPayload extracts video covers/4K/duration without misusing image preview_url as streamUrl', () => {
+  const target = parseQuarkShareUrl('pan.quark.cn/s/831c2b492c75#/list/share')!;
+  const detail = parseQuarkShareDetailPayload(
+    {
+      code: 0,
+      data: {
+        share: { title: 'F 复仇者联盟', all_file_num: 19, file_only_num: 12 },
+        list: [
+          {
+            fid: 'DIR_1',
+            file_name: '复仇者联盟1 (2012)',
+            dir: true,
+            file_type: 0,
+            include_items: 2,
+          },
+          {
+            fid: 'VID_1',
+            file_name: '2012 UHD BluRay REMUX 2160p.mkv',
+            pdir_fid: 'DIR_1',
+            dir: false,
+            file_type: 1,
+            category: 1,
+            format_type: 'video/x-matroska',
+            size: 60280774394,
+            duration: 8576,
+            video_max_resolution: '4k',
+            video_width: 3840,
+            video_height: 2160,
+            thumbnail: 'https://thumb.quark.cn/small.png',
+            big_thumbnail: 'https://thumb.quark.cn/big.png',
+            preview_url: 'https://dl.quark.cn/preview_webp',
+          },
+          {
+            fid: 'TXT_1',
+            file_name: 'readme.txt',
+            dir: false,
+            file_type: 1,
+          },
+        ],
+      },
+      metadata: { _total: 3 },
+    },
+    target,
+    { folderLabel: '复仇者联盟1 (2012)' }
+  );
+
+  assert.equal(detail.title, 'F 复仇者联盟');
+  assert.equal(detail.folders.length, 1);
+  assert.equal(detail.folders[0].badge, '含 2 项');
+  assert.equal(detail.videos.length, 1);
+  const vid = detail.videos[0];
+  assert.equal(vid.streamUrl, undefined); // preview_url is an image, NOT a video stream
+  assert.equal(vid.posterUrl, 'https://thumb.quark.cn/big.png');
+  assert.deepEqual(vid.posterFallbacks, [
+    'https://dl.quark.cn/preview_webp',
+    'https://thumb.quark.cn/small.png',
+  ]);
+  assert.equal(vid.resolutionLabel, '4K');
+  assert.equal(vid.durationLabel, '2:22:56');
+  assert.equal(vid.folderLabel, '复仇者联盟1 (2012)');
+  assert.match(vid.badge || '', /4K/);
+
+  const pwdErr = parseQuarkShareTokenPayload({ code: 41012, message: 'passcode error' });
+  assert.equal(pwdErr.passwordRequired, true);
+});
+
+test('streamMultiVideoCatalog unwraps Quark root wrapper folder, streams nested videos, and handles folder mode & passcodes', async () => {
+  const shareUrl = 'pan.quark.cn/s/831c2b492c75#/list/share';
+  const fetcher = async (url: string, opts?: { method?: string; body?: string }) => {
+    if (url.includes('/sharepage/token')) {
+      assert.equal(opts?.method, 'POST');
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: { stoken: 'TEST_STOKEN_ABC=', title: 'F 复仇者联盟' },
+        }),
+      };
+    }
+    const u = new URL(url);
+    const pdir = u.searchParams.get('pdir_fid');
+    if (pdir === '0') {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            share: { title: 'F 复仇者联盟', all_file_num: 6, file_only_num: 2 },
+            list: [{ fid: 'ROOT_WRAP', file_name: 'F 复仇者联盟', dir: true, file_type: 0, include_items: 2 }],
+          },
+          metadata: { _total: 1 },
+        }),
+      };
+    }
+    if (pdir === 'ROOT_WRAP') {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            list: [
+              { fid: 'MOV_1', file_name: '复仇者联盟1 (2012)', dir: true, file_type: 0, include_items: 1 },
+              { fid: 'MOV_2', file_name: '复仇者联盟2 (2015)', dir: true, file_type: 0, include_items: 1 },
+            ],
+          },
+          metadata: { _total: 2 },
+        }),
+      };
+    }
+    if (pdir === 'MOV_1') {
+      return {
+        finalUrl: url,
+        status: 200,
+        body: JSON.stringify({
+          code: 0,
+          data: {
+            list: [
+              {
+                fid: 'VID_1',
+                file_name: 'Avengers.1.4K.mkv',
+                pdir_fid: 'MOV_1',
+                dir: false,
+                file_type: 1,
+                category: 1,
+                video_max_resolution: '4k',
+                duration: 8576,
+                size: 50000000000,
+                big_thumbnail: 'https://thumb.quark.cn/a1.png',
+              },
+            ],
+          },
+          metadata: { _total: 1 },
+        }),
+      };
+    }
+    return {
+      finalUrl: url,
+      status: 200,
+      body: JSON.stringify({
+        code: 0,
+        data: {
+          list: [
+            {
+              fid: 'VID_2',
+              file_name: 'Avengers.2.1080p.mkv',
+              pdir_fid: 'MOV_2',
+              dir: false,
+              file_type: 1,
+              category: 1,
+              video_max_resolution: 'super',
+              duration: 8460,
+              size: 20000000000,
+              big_thumbnail: 'https://thumb.quark.cn/a2.png',
+            },
+          ],
+        },
+        metadata: { _total: 1 },
+      }),
+    };
+  };
+
+  // Auto flat mode unwraps ROOT_WRAP and streams all nested videos with parent folder labels
+  const flatRes = await streamMultiVideoCatalog(shareUrl, fetcher, { onBatch: () => {} });
+  assert.equal(flatRes.meta.provider, 'quark');
+  assert.equal(flatRes.meta.quarkViewMode, 'flat');
+  assert.equal(flatRes.meta.sourceKind, 'quark-api');
+  assert.equal(flatRes.items.length, 2);
+  assert.equal(flatRes.items[0].folderLabel, '复仇者联盟1 (2012)');
+  assert.equal(flatRes.items[1].resolutionLabel, '1080P');
+
+  // Explicit folder mode stays at root folder view
+  const folderRes = await streamMultiVideoCatalog(shareUrl, fetcher, {
+    quarkMode: 'folder',
+    onBatch: () => {},
+  });
+  assert.equal(folderRes.meta.quarkViewMode, 'folder');
+  assert.equal(folderRes.items.length, 1);
+  assert.equal(folderRes.items[0].isFolder, true);
+
+  // Passcode-required share returns structured passwordRequired meta
+  const lockedRes = await streamMultiVideoCatalog(
+    shareUrl,
+    async (url) => ({
+      finalUrl: url,
+      status: 200,
+      body: JSON.stringify({ code: 41012, message: 'need passcode' }),
+    }),
+    { onBatch: () => {} }
+  );
+  assert.equal(lockedRes.items.length, 0);
+  assert.equal(lockedRes.meta.passwordRequired, true);
+});
+

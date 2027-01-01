@@ -152,8 +152,11 @@ import { StreamingVideoCatalogSection } from './StreamingVideoCatalogSection';
 import { VideoPreviewReel } from './VideoPreviewReel';
 import { VideoSliceStrip } from './VideoSliceStrip';
 import {
+  isCloudShareCatalogUrl,
   isLikelyMultiVideoListingUrl,
+  normalizeCloudShareUrl,
   parsePikPakShareUrl,
+  parseQuarkShareUrl,
   streamMultiVideoCatalog,
   type CatalogBreadcrumb,
   type CatalogVideoItem,
@@ -677,18 +680,19 @@ export function ExtractorWorkbench({
 
   const canFavoriteVerifyUrl = useMemo(() => {
     const trimmed = verifyDetailUrl.trim();
-    if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
+    const normalized = normalizeCloudShareUrl(trimmed);
+    if (!normalized || !/^https?:\/\//i.test(normalized)) return false;
     if (isVerifyUrlFavorited) return true;
-    if (parsePikPakShareUrl(trimmed) || isLikelyMultiVideoListingUrl(trimmed)) return true;
+    if (isCloudShareCatalogUrl(normalized) || isLikelyMultiVideoListingUrl(normalized)) return true;
     if (
       catalogItems.length >= 2 &&
       catalogSourceUrl &&
-      normalizeCatalogUrlKey(trimmed) === normalizeCatalogUrlKey(catalogSourceUrl)
+      normalizeCatalogUrlKey(normalized) === normalizeCatalogUrlKey(catalogSourceUrl)
     ) {
       return true;
     }
     try {
-      const u = new URL(trimmed);
+      const u = new URL(normalized);
       const cleanPath = u.pathname.replace(/\/+$/, '');
       if (!cleanPath || /^\/(?:index|home|videos?|movies?|list|category|catalog|s)$/i.test(cleanPath)) {
         return true;
@@ -1007,11 +1011,16 @@ export function ExtractorWorkbench({
   function startStreamingMultiVideoCatalog(
     targetUrl: string,
     siteSnapshot?: ExtractedSiteProfile | null,
-    opts?: { force?: boolean }
+    opts?: {
+      force?: boolean;
+      passcode?: string;
+      quarkMode?: 'auto' | 'folder' | 'flat';
+      quarkFolderLabel?: string;
+    }
   ) {
-    const cleanUrl = (targetUrl || '').trim();
+    const cleanUrl = normalizeCloudShareUrl(targetUrl);
     if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) return;
-    if (!opts?.force && lastAutoCatalogUrlRef.current === cleanUrl && catalogItems.length >= 2) {
+    if (!opts?.force && lastAutoCatalogUrlRef.current === cleanUrl && catalogItems.length >= 1) {
       return;
     }
 
@@ -1025,11 +1034,22 @@ export function ExtractorWorkbench({
     const activeSite = siteSnapshot ?? selectedSite;
     const useProxy = activeSite ? isSiteProxyEnabled(activeSite) : true;
     const isPikPakShare = Boolean(parsePikPakShareUrl(cleanUrl));
+    const isQuarkShare = Boolean(parseQuarkShareUrl(cleanUrl));
     if (isPikPakShare) {
       setCatalogItems([]);
       setCatalogMeta({
         title: 'PikPak 共享目录',
         sourceKind: 'pikpak-api',
+        provider: 'pikpak',
+        isStreaming: true,
+        hasMore: true,
+      });
+    } else if (isQuarkShare) {
+      setCatalogItems([]);
+      setCatalogMeta({
+        title: '夸克网盘分享',
+        sourceKind: 'quark-api',
+        provider: 'quark',
         isStreaming: true,
         hasMore: true,
       });
@@ -1042,6 +1062,9 @@ export function ExtractorWorkbench({
       cleanUrl,
       (reqUrl, reqOpts) =>
         fetchMultiVideoCatalogTextSmart(reqUrl, {
+          method: reqOpts?.method,
+          body: reqOpts?.body,
+          contentType: reqOpts?.contentType,
           referer: reqOpts?.referer,
           accept: reqOpts?.accept,
           cookie: customCookie.trim() || undefined,
@@ -1052,6 +1075,9 @@ export function ExtractorWorkbench({
         }),
       {
         signal: controller.signal,
+        passcode: opts?.passcode,
+        quarkMode: opts?.quarkMode,
+        quarkFolderLabel: opts?.quarkFolderLabel,
         onBatch: (nextItems, nextMeta) => {
           if (controller.signal.aborted) return;
           setCatalogItems(nextItems);
@@ -1079,13 +1105,15 @@ export function ExtractorWorkbench({
       lastAutoCatalogUrlRef.current = '';
       return;
     }
-    const candidateUrl = (selectedSite.homePageUrl || selectedSite.mainUrl || '').trim();
+    const candidateUrl = normalizeCloudShareUrl(
+      selectedSite.homePageUrl || selectedSite.mainUrl || ''
+    );
     const isMultiCatalogSite =
-      Boolean(parsePikPakShareUrl(candidateUrl)) ||
+      isCloudShareCatalogUrl(candidateUrl) ||
       selectedSite.searchConfig?.mode === 'page-catalog';
     if (!isMultiCatalogSite) {
       // Keep collapsed & empty by default on ordinary single-video sites
-      if (lastAutoCatalogUrlRef.current && !parsePikPakShareUrl(lastAutoCatalogUrlRef.current)) {
+      if (lastAutoCatalogUrlRef.current && !isCloudShareCatalogUrl(lastAutoCatalogUrlRef.current)) {
         catalogAbortRef.current?.abort();
         setCatalogItems([]);
         setCatalogMeta(null);
@@ -1155,6 +1183,44 @@ export function ExtractorWorkbench({
         ...prev,
         playbackVerification: directPv,
       }));
+    } else if (item.source === 'quark-api') {
+      const metaBits = [
+        item.folderLabel ? `所在目录：${item.folderLabel}` : '',
+        item.resolutionLabel ? `画质：${item.resolutionLabel}` : '',
+        item.sizeLabel ? `大小：${item.sizeLabel}` : '',
+        item.durationLabel ? `时长：${item.durationLabel}` : '',
+      ].filter(Boolean);
+      const quarkPv: PlaybackVerificationSummary = {
+        verifiedAt: new Date().toISOString(),
+        testedTitle: item.title,
+        testedDetailUrl: item.detailUrl,
+        status: 'untested',
+        playableCount: 0,
+        totalRoutesTested: 0,
+        decryptionMethods: ['quark-api'],
+        routes: [],
+        summaryText:
+          '已获取夸克网盘视频元数据与高清封面；夸克未登录分享不开放匿名播放直链，如需播放请打开「内置浏览器」登录夸克或点击「真机抓流强制重测」。',
+        testedMetadata: {
+          ...(item.posterUrl ? { posterUrl: item.posterUrl } : {}),
+          ...(item.posterFallbacks?.length ? { posterFallbacks: item.posterFallbacks } : {}),
+          ...(item.durationLabel ? { duration: item.durationLabel } : {}),
+          ...(item.folderLabel ? { series: item.folderLabel } : {}),
+          ...(item.resolutionLabel ? { label: item.resolutionLabel } : {}),
+          ...(metaBits.length > 0 ? { description: metaBits.join(' · ') } : {}),
+        },
+      };
+      setSelectedRouteTabIdx(0);
+      if (item.posterUrl) {
+        setResolvedPosters((prev) => ({
+          ...prev,
+          [item.detailUrl]: item.posterUrl!,
+        }));
+      }
+      onUpdateSite(selectedSite.id, (prev) => ({
+        ...prev,
+        playbackVerification: quarkPv,
+      }));
     } else {
       void handleVerifyPlayback({
         detailUrl: item.detailUrl,
@@ -1171,11 +1237,20 @@ export function ExtractorWorkbench({
   }
 
   function handleOpenCatalogFolder(item: CatalogVideoItem) {
-    startStreamingMultiVideoCatalog(item.detailUrl, selectedSite, { force: true });
+    startStreamingMultiVideoCatalog(item.detailUrl, selectedSite, {
+      force: true,
+      quarkMode: item.source === 'quark-api' ? 'folder' : undefined,
+      quarkFolderLabel: item.source === 'quark-api' ? item.title : undefined,
+    });
   }
 
   function handleNavigateCatalogBreadcrumb(crumb: CatalogBreadcrumb) {
-    startStreamingMultiVideoCatalog(crumb.url, selectedSite, { force: true });
+    startStreamingMultiVideoCatalog(crumb.url, selectedSite, {
+      force: true,
+      quarkMode: parseQuarkShareUrl(crumb.url) ? 'folder' : undefined,
+      quarkFolderLabel:
+        parseQuarkShareUrl(crumb.url) && crumb.id && crumb.id !== '0' ? crumb.label : undefined,
+    });
   }
   const activeSniffResult = sniffResult ?? selectedSite?.savedSniffResult ?? null;
   const suggestedKeywordPick = useMemo(
@@ -2221,18 +2296,29 @@ export function ExtractorWorkbench({
     const siteSnapshot = opts?.siteOverride || selectedSite;
     if (!siteSnapshot) return;
     const siteId = siteSnapshot.id;
-    const effectiveDetailUrl = (opts?.detailUrl ?? verifyDetailUrl).trim() || undefined;
+    const rawEffectiveDetailUrl = (opts?.detailUrl ?? verifyDetailUrl).trim() || undefined;
+    const effectiveDetailUrl = rawEffectiveDetailUrl
+      ? normalizeCloudShareUrl(rawEffectiveDetailUrl)
+      : undefined;
     const effectiveQuery = effectiveDetailUrl
       ? undefined
       : (opts?.query ?? searchTestQuery).trim() || undefined;
     if (
       effectiveDetailUrl &&
-      parsePikPakShareUrl(effectiveDetailUrl) &&
+      isCloudShareCatalogUrl(effectiveDetailUrl) &&
       opts?.focusOnClick !== false &&
       !opts?.skipCatalogRefresh
     ) {
       // Automatically populate the streaming multi-video catalog section for shared folder links
       startStreamingMultiVideoCatalog(effectiveDetailUrl, siteSnapshot, { force: true });
+      // Quark share pages are empty CSR shells without login; catalog API already loads all entries cleanly.
+      if (parseQuarkShareUrl(effectiveDetailUrl) && !opts?.forceBrowserSniff) {
+        focusedVideoUrlRef.current = effectiveDetailUrl;
+        setVerifyDetailUrl(effectiveDetailUrl);
+        setSelectedVideoUrl(effectiveDetailUrl);
+        setPlaybackVerifyError(null);
+        return;
+      }
     }
     const taskKey = effectiveDetailUrl
       ? getTaskKey(siteId, effectiveDetailUrl)
@@ -3928,7 +4014,7 @@ export function ExtractorWorkbench({
           const singleExtracted = data.sites[0];
           const targetUrl = singleExtracted.homePageUrl || validUrls[0];
           if (
-            parsePikPakShareUrl(targetUrl) ||
+            isCloudShareCatalogUrl(targetUrl) ||
             singleExtracted.searchConfig?.mode === 'page-catalog'
           ) {
             startStreamingMultiVideoCatalog(targetUrl, singleExtracted, { force: true });
@@ -7410,12 +7496,13 @@ export function ExtractorWorkbench({
                           <div className="flex items-center gap-1.5 min-w-0">
                             <div className="relative flex-1 min-w-0">
                               <input
-                                type="url"
+                                type="text"
+                                inputMode="url"
                                 data-testid="verify-detail-url-input"
                                 data-favorited={isVerifyUrlFavorited ? 'true' : 'false'}
                                 value={verifyDetailUrl}
                                 onChange={(e) => setVerifyDetailUrl(e.target.value)}
-                                placeholder="可选：指定单部详情页或主页/多视频列表 URL"
+                                placeholder="可选：指定单部详情页、网盘分享或主页/多视频列表 URL"
                                 className={`w-full rounded-md border px-2.5 py-1.5 text-xs font-mono focus:outline-none transition-[border-color,background-color,box-shadow] duration-300 ${
                                   canFavoriteVerifyUrl ? 'pr-8' : ''
                                 } ${
@@ -7659,6 +7746,24 @@ export function ExtractorWorkbench({
                       onSelectVideo={handleSelectCatalogVideo}
                       onOpenFolder={handleOpenCatalogFolder}
                       onNavigateBreadcrumb={handleNavigateCatalogBreadcrumb}
+                      onSwitchQuarkMode={
+                        catalogSourceUrl && parseQuarkShareUrl(catalogSourceUrl)
+                          ? (mode) =>
+                              startStreamingMultiVideoCatalog(catalogSourceUrl, selectedSite, {
+                                force: true,
+                                quarkMode: mode,
+                              })
+                          : undefined
+                      }
+                      onSubmitPasscode={
+                        catalogSourceUrl && parseQuarkShareUrl(catalogSourceUrl)
+                          ? (code) =>
+                              startStreamingMultiVideoCatalog(catalogSourceUrl, selectedSite, {
+                                force: true,
+                                passcode: code,
+                              })
+                          : undefined
+                      }
                       onRefresh={
                         catalogSourceUrl
                           ? () => startStreamingMultiVideoCatalog(catalogSourceUrl, selectedSite, { force: true })
