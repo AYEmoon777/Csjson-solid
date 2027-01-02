@@ -626,7 +626,9 @@ interface NativeBrowserPluginInterface {
   addListener?: (
     eventName: string,
     listenerFunc: (data: Record<string, unknown>) => void
-  ) => Promise<{ remove: () => Promise<void> }>;
+  ) =>
+    | { remove: () => Promise<void> | void }
+    | Promise<{ remove: () => Promise<void> | void }>;
 }
 
 interface CapacitorWindow extends Window {
@@ -1648,15 +1650,21 @@ export async function addAppUpdateProgressListener(
   const plugin = getNativeBrowserPlugin();
   if (!plugin || typeof plugin.addListener !== 'function') return null;
   try {
-    const handle = await plugin.addListener('appUpdateProgress', (data) => {
-      listener({
-        downloaded: Number(data?.downloaded) || 0,
-        total: Number(data?.total) || -1,
-        percent: typeof data?.percent === 'number' ? data.percent : -1,
-      });
-    });
+    const handle = await Promise.resolve(
+      plugin.addListener('appUpdateProgress', (data) => {
+        listener({
+          downloaded: Number(data?.downloaded) || 0,
+          total: Number(data?.total) || -1,
+          percent: typeof data?.percent === 'number' ? data.percent : -1,
+        });
+      })
+    );
     return () => {
-      void handle.remove().catch(() => {});
+      try {
+        void Promise.resolve(handle?.remove?.()).catch(() => {});
+      } catch {
+        // ignore listener cleanup errors
+      }
     };
   } catch {
     return null;
@@ -2473,9 +2481,18 @@ export function addFloatingPipEventListener(
     return () => {};
   }
   let removed = false;
-  let handleRef: { remove: () => Promise<void> } | null = null;
-  void plugin
-    .addListener('floatingPipEvent', (raw) => {
+  let handleRef: { remove: () => Promise<void> | void } | null = null;
+  const safelyRemoveHandle = (handle: { remove?: () => Promise<void> | void } | null | undefined) => {
+    if (!handle || typeof handle.remove !== 'function') return;
+    try {
+      void Promise.resolve(handle.remove()).catch(() => {});
+    } catch {
+      // ignore cleanup failures
+    }
+  };
+  try {
+    // Capacitor Android bridge may return a PluginListenerHandle synchronously OR a Promise depending on version
+    const maybeHandle = plugin.addListener('floatingPipEvent', (raw) => {
       if (removed || !raw) return;
       const action = raw.action;
       if (action !== 'bounds' && action !== 'expand' && action !== 'close') return;
@@ -2486,21 +2503,29 @@ export function addFloatingPipEventListener(
         ...(typeof raw.width === 'number' && Number.isFinite(raw.width) ? { width: raw.width } : {}),
         ...(typeof raw.height === 'number' && Number.isFinite(raw.height) ? { height: raw.height } : {}),
       });
-    })
-    .then((handle) => {
-      if (removed) {
-        void handle.remove().catch(() => {});
-      } else {
-        handleRef = handle;
-      }
-    })
-    .catch(() => {});
+    });
+    if (maybeHandle && typeof (maybeHandle as Promise<unknown>).then === 'function') {
+      void Promise.resolve(maybeHandle)
+        .then((handle) => {
+          if (removed) {
+            safelyRemoveHandle(handle);
+          } else {
+            handleRef = handle;
+          }
+        })
+        .catch(() => {});
+    } else if (maybeHandle && typeof (maybeHandle as { remove?: unknown }).remove === 'function') {
+      handleRef = maybeHandle as { remove: () => Promise<void> | void };
+    }
+  } catch {
+    // ignore native bridge listener registration failure
+  }
   return () => {
     removed = true;
     if (handleRef) {
       const h = handleRef;
       handleRef = null;
-      void h.remove().catch(() => {});
+      safelyRemoveHandle(h);
     }
   };
 }

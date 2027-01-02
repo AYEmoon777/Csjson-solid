@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { buildDockHoleClipPath, toLocalElementHole } from './dockHole';
+import { addFloatingPipEventListener } from './nativeBrowser.ts';
 
 test('toLocalElementHole converts viewport hole coordinates into each element local box space', () => {
   // Exact reproduction of Screenshot 2: floating mini player at (110, 465, 250x140)
@@ -139,3 +140,67 @@ test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) wi
   const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
   assert.match(cssSrc, /html\[data-sf-hole-dragging="1"\] \[data-app-topbar="true"\]/);
 });
+
+test('addFloatingPipEventListener handles both synchronous and Promise Capacitor PluginListenerHandle without throwing', async () => {
+  const g = globalThis as unknown as { window?: Record<string, unknown> };
+  const prevWin = g.window;
+  try {
+    let syncRemoved = false;
+    const emitted: Array<(data: Record<string, unknown>) => void> = [];
+    g.window = {
+      Capacitor: {
+        isNativePlatform: () => true,
+        Plugins: {
+          NativeBrowser: {
+            open: async () => null,
+            addListener: (_ev: string, cb: (data: Record<string, unknown>) => void) => {
+              emitted.push(cb);
+              // Synchronous handle returning void on remove() (matches Capacitor Android native proxy)
+              return {
+                remove: () => {
+                  syncRemoved = true;
+                },
+              };
+            },
+          },
+        },
+      },
+    };
+    const events: string[] = [];
+    const cleanupSync = addFloatingPipEventListener((ev) => events.push(ev.action));
+    assert.equal(emitted.length, 1);
+    emitted[0]({ action: 'bounds', x: 10, y: 20, width: 200, height: 112 });
+    assert.deepEqual(events, ['bounds']);
+    cleanupSync();
+    assert.equal(syncRemoved, true);
+
+    // Async Promise handle
+    let asyncRemoved = false;
+    g.window = {
+      Capacitor: {
+        isNativePlatform: () => true,
+        Plugins: {
+          NativeBrowser: {
+            open: async () => null,
+            addListener: async () => ({
+              remove: async () => {
+                asyncRemoved = true;
+              },
+            }),
+          },
+        },
+      },
+    };
+    const cleanupAsync = addFloatingPipEventListener(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    cleanupAsync();
+    assert.equal(asyncRemoved, true);
+  } finally {
+    if (prevWin === undefined) {
+      delete g.window;
+    } else {
+      g.window = prevWin;
+    }
+  }
+});
+
