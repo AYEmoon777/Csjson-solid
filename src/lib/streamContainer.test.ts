@@ -15,6 +15,7 @@ import {
   isWebViewUnsupportedContainer,
   parseContentRangeTotalBytes,
   parseDetectedContainerHeader,
+  parseHttp416RangeDiagnostic,
   parseMp4DurationSeconds,
   shouldProactivelySniffStreamContainer,
   shouldPromoteProbeToNativeExo,
@@ -453,4 +454,54 @@ test('computeTsDurationSeconds decodes head/tail 188B MPEG-TS PES PTS accurately
   assert.equal(computeTsDurationSeconds(head, tail), 6000);
 });
 
+test('classifyStreamVariant prioritizes URL category=original over stale transcoded hints and parseHttp416RangeDiagnostic detects mid-stream 416', () => {
+  assert.equal(
+    classifyStreamVariant(
+      'https://dl-a10b-1531.mypikpak.com/download/?fid=6M2CzIeb&category=original',
+      '全帧文档钩子抓流 · 转码',
+      '转码'
+    ),
+    'original'
+  );
+  assert.equal(
+    classifyStreamVariant(
+      'https://dl-a10b-1531.mypikpak.com/download/?fid=6M2CzIeb&category=transcoded',
+      '原画'
+    ),
+    'transcoded'
+  );
 
+  const midDiag = parseHttp416RangeDiagnostic(
+    '无法播放：CDN HTTP 416 (hits=5,416[bytes=6752872604-|bytes */10866617343]@stream.media)'
+  );
+  assert.equal(midDiag.is416, true);
+  assert.equal(midDiag.isMidStreamAnomaly, true);
+  assert.equal(midDiag.requestedBytes, 6752872604);
+  assert.equal(midDiag.totalBytes, 10866617343);
+  assert.equal(midDiag.progressPct, 62);
+
+  const eofDiag = parseHttp416RangeDiagnostic(
+    '无法播放：CDN HTTP 416 (hits=2,416[bytes=10866617343-|bytes */10866617343]@stream.media)'
+  );
+  assert.equal(eofDiag.is416, true);
+  assert.equal(eofDiag.isMidStreamAnomaly, false);
+  assert.equal(eofDiag.progressPct, 100);
+
+  const pipServiceSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/FloatingPipService.java'),
+    'utf8'
+  );
+  assert.match(pipServiceSrc, /PROGRESSIVE_PARALLEL_CHUNK_SIZE = 2 \* 1024 \* 1024/);
+  assert.match(pipServiceSrc, /PROGRESSIVE_PARALLEL_WORKERS = 2/);
+  assert.match(pipServiceSrc, /activeEdgeUrlRef/);
+  assert.match(pipServiceSrc, /parseRequestedRangeStart/);
+  assert.match(pipServiceSrc, /parseContentRangeTotal/);
+
+  const localProxySrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/LocalMediaProxy.java'),
+    'utf8'
+  );
+  assert.match(localProxySrc, /PARALLEL_CHUNK_SIZE = 2 \* 1024 \* 1024/);
+  assert.match(localProxySrc, /PARALLEL_WORKERS = 2/);
+  assert.match(localProxySrc, /activeEdgeUrlRef/);
+});

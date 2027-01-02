@@ -748,35 +748,53 @@ export function VideoDetailDrawer({
   const hostLabel = extractHostname(
     activeItem?.pageUrl || activeItem?.detailUrl || activeItem?.siteUrl || activeItem?.embedUrl
   );
-  const hasDur = Boolean(activeItem && activeItem.durationSeconds > 0);
+  const activeItemStreamType = activeItem
+    ? activeItem.streamUrl || activeItem.streamType
+      ? inferPlaybackStreamType(activeItem.streamUrl, activeItem.streamType)
+      : undefined
+    : undefined;
+
+  const effectiveStreamUrl = activeStreamUrl || activeItem?.streamUrl || '';
+  const drawerRouteList = routes || [];
+  const activeRouteOpt =
+    drawerRouteList.find(
+      (opt) => Boolean(effectiveStreamUrl) && opt.route.streamUrl === effectiveStreamUrl
+    ) ?? null;
+
+  const activeRouteDurSec =
+    activeRouteOpt &&
+    typeof activeRouteOpt.route.durationSeconds === 'number' &&
+    Number.isFinite(activeRouteOpt.route.durationSeconds) &&
+    activeRouteOpt.route.durationSeconds > 0
+      ? activeRouteOpt.route.durationSeconds
+      : 0;
+  const effectiveDurationSeconds =
+    activeRouteDurSec > 0 ? activeRouteDurSec : activeItem?.durationSeconds || 0;
+
+  const hasDur = Boolean(activeItem && effectiveDurationSeconds > 0);
   const progressPct =
     hasDur && activeItem
       ? Math.min(
           100,
           Math.max(
             0,
-            Math.round(
-              (activeItem.progressRatio || activeItem.currentTimeSeconds / activeItem.durationSeconds) *
-                100
-            )
+            Math.round((activeItem.currentTimeSeconds / effectiveDurationSeconds) * 100)
           )
         )
       : 0;
   const remainingSec =
-    activeItem && hasDur && !activeItem.completed && activeItem.durationSeconds > activeItem.currentTimeSeconds
-      ? activeItem.durationSeconds - activeItem.currentTimeSeconds
+    activeItem && hasDur && !activeItem.completed && effectiveDurationSeconds > activeItem.currentTimeSeconds
+      ? effectiveDurationSeconds - activeItem.currentTimeSeconds
       : 0;
 
-  const displayStreamType = activeItem
-    ? activeItem.streamUrl || activeItem.streamType
-      ? inferPlaybackStreamType(activeItem.streamUrl, activeItem.streamType)
-      : undefined
-    : undefined;
+  const displayStreamType = activeRouteOpt?.route.streamType || activeItemStreamType;
+  const effectiveResolutionLabel =
+    activeItem?.resolutionLabel || activeRouteOpt?.route.videoSpec?.qualityLabel || undefined;
 
   const specSummary = (() => {
     if (!activeItem) return '';
     const parts: string[] = [];
-    if (activeItem.resolutionLabel) parts.push(activeItem.resolutionLabel);
+    if (effectiveResolutionLabel) parts.push(effectiveResolutionLabel);
     if (displayStreamType) parts.push(displayStreamType.toUpperCase());
     if (globalProxyEnabled && activeItem.useProxy !== false) parts.push('代理通道');
     else if (activeItem.useProxy === true) parts.push('代理通道');
@@ -790,8 +808,13 @@ export function VideoDetailDrawer({
     const parts: string[] = [];
     const epBadge = formatEpisodeBadgeLabel(activeItem.episodeLabel) || activeEpisodeBadge;
     if (epBadge) parts.push(epBadge);
-    if (activeItem.lineName) parts.push(activeItem.lineName);
-    if (activeItem.serverLabel && activeItem.serverLabel !== activeItem.lineName) {
+    const activeLineLabel = activeRouteOpt?.route.serverLabel || activeItem.lineName;
+    if (activeLineLabel) parts.push(activeLineLabel);
+    if (
+      activeItem.serverLabel &&
+      activeItem.serverLabel !== activeLineLabel &&
+      !activeRouteOpt
+    ) {
       parts.push(activeItem.serverLabel);
     }
     return parts.join(' · ');
@@ -807,13 +830,11 @@ export function VideoDetailDrawer({
     return parts.join(' · ');
   })();
 
-  const effectiveStreamUrl = activeStreamUrl || activeItem?.streamUrl || '';
   const activeStreamVariant = getStreamVariantInfo(
     effectiveStreamUrl,
-    activeItem?.serverLabel,
-    activeItem?.lineName
+    activeRouteOpt?.route.serverLabel ?? activeItem?.serverLabel,
+    activeRouteOpt?.route.statusText ?? activeItem?.lineName
   );
-  const drawerRouteList = routes || [];
   const drawerHasOriginalRoute = drawerRouteList.some(
     (opt) =>
       getStreamVariantInfo(opt.route.streamUrl, opt.route.serverLabel, opt.route.statusText)
@@ -1031,9 +1052,9 @@ export function VideoDetailDrawer({
                       {activeEpisodeBadge}
                     </span>
                   )}
-                  {activeItem.resolutionLabel && (
+                  {effectiveResolutionLabel && (
                     <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-mono leading-none">
-                      {activeItem.resolutionLabel}
+                      {effectiveResolutionLabel}
                     </span>
                   )}
                   {displayStreamType && (
@@ -1091,7 +1112,7 @@ export function VideoDetailDrawer({
               </div>
               <div className="rounded-xl bg-slate-50 border border-slate-200/70 px-3 py-2 text-center">
                 <div className="text-[13px] font-bold text-slate-900 truncate">
-                  {activeItem.resolutionLabel || displayStreamType?.toUpperCase() || '视频流'}
+                  {effectiveResolutionLabel || displayStreamType?.toUpperCase() || '视频流'}
                 </div>
                 <div className="text-[11px] text-slate-500 mt-0.5">视频规格</div>
               </div>
@@ -1123,7 +1144,7 @@ export function VideoDetailDrawer({
                     剩余 {formatHistoryTime(remainingSec)}
                   </span>
                 )}
-                <span>{hasDur ? formatHistoryTime(activeItem.durationSeconds) : '--:--'}</span>
+                <span>{hasDur ? formatHistoryTime(effectiveDurationSeconds) : '--:--'}</span>
               </div>
             </div>
           )}
@@ -1240,6 +1261,11 @@ export function VideoDetailDrawer({
                           <span className="truncate text-[11.5px] font-medium">
                             {r.serverLabel}
                           </span>
+                          {isActiveRoute && (
+                            <span className="shrink-0 rounded bg-blue-600 px-1 py-0.5 text-[9px] font-semibold leading-none text-white">
+                              当前
+                            </span>
+                          )}
                         </div>
                         {typeof rMs === 'number' ? (
                           <span

@@ -92,6 +92,11 @@ test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) wi
   assert.match(pipJava, /private void safeUpdateLayout\(\)[\s\S]*?if \(mountedInActivity \|\| rootView\.getParent\(\) instanceof ViewGroup\) return;/);
   assert.match(pipJava, /private void clampAndUpdatePosition\(int x, int y\)[\s\S]*?if \(mountedInActivity \|\| isDockedMode\) return;/);
   assert.match(pipJava, /if \(!isDockedMode && !mountedInActivity\) \{\s*clampAndUpdatePosition\(/);
+  // Regression guards for native-led front elevation & 120fps RenderThread drag (zero layer split)
+  assert.match(pipJava, /public interface DockEventListener/);
+  assert.match(pipJava, /public static boolean setDockLayerStateStatic\(/);
+  assert.match(pipJava, /private void applyHostLayerState\(boolean front, boolean interactive\)/);
+  assert.match(pipJava, /if \(mountedInActivity && dockInteractive\)/);
 
   const pluginJava = fs.readFileSync(
     path.resolve(process.cwd(), 'android-assets/java/com/streamforge/cloudstream/NativeBrowserPlugin.java'),
@@ -100,7 +105,9 @@ test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) wi
   assert.match(pluginJava, /FloatingPipService\.setDockHostStatic\(/);
   assert.match(pluginJava, /ret\.put\("inActivityDock", FloatingPipService\.isInActivityDockAvailable\(\)\)/);
   assert.match(pluginJava, /wv\.getLocationInWindow\(wvLoc\)/);
-  assert.match(pluginJava, /FloatingPipService\.updateDockedBoundsStatic\(r\[0\], r\[1\], r\[2\], r\[3\], r\[4\], r\[5\], radiusDp, visible, 1\.0f\)/);
+  assert.match(pluginJava, /FloatingPipService\.updateDockedBoundsStatic\(r\[0\], r\[1\], r\[2\], r\[3\], r\[4\], r\[5\], radiusDp, visible, 1\.0f, front, interactive, hasLayerFlags\)/);
+  assert.match(pluginJava, /public void setFloatingPipDockState\(PluginCall call\)/);
+  assert.match(pluginJava, /notifyListeners\("floatingPipEvent", ev\)/);
 
   const playerSrc = fs.readFileSync(
     path.resolve(process.cwd(), 'src/components/PlaybackPreviewPlayer.tsx'),
@@ -113,6 +120,13 @@ test('in-Activity dock architecture keeps video strictly opaque (alpha = 1.0) wi
   assert.match(playerSrc, /endDockHoleDrag\(\)/);
   assert.match(playerSrc, /nativeRectRafRef\.current = window\.requestAnimationFrame\(/);
   assert.match(playerSrc, /const base = fsDrag\.baseRect;[\s\S]*?flushNativeBoundsMath\(/);
+  assert.match(playerSrc, /const inAppNativeMiniActive =/);
+  assert.match(playerSrc, /setNativeFloatingPipDockState\(/);
+  assert.match(playerSrc, /addFloatingPipEventListener\(/);
+  assert.match(playerSrc, /nativeFrontMotionRef\.current = true/);
+
+  const appSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+  assert.match(appSrc, /suspendFrontFloating=/);
 
   const dockHoleSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/lib/dockHole.ts'), 'utf8');
   assert.match(dockHoleSrc, /const CORNER_SEGMENTS = 3;/);

@@ -547,29 +547,35 @@ export function classifyStreamVariant(
   const decodedUrl = rawUrl ? safeDecodeUrlForVariant(rawUrl) : '';
   const hintText = hints.filter((h): h is string => Boolean(h && h.trim())).join(' ');
 
-  // Magnet links & wrapped magnet gateways (e.g. keepshare.org/.../magnet:...) always get their own tag.
+  // 1. Explicit magnet URLs or magnet hints always get their own tag.
   if (isMagnetLink(rawUrl) || isMagnetLink(decodedUrl) || /磁力|(?<![a-z])magnet(?![a-z])/i.test(hintText)) {
     return 'magnet';
   }
 
-  // Check transcoded indicators first so explicit transcode markers always win.
-  if (
+  // 2. Explicit URL variant parameters take precedence over stale route/history hints.
+  const urlIsTranscoded =
     /[?&](?:category|type|mode|kind|profile|variant|fmt|quality|src)=transcod(?:e|ed|ing)\b/i.test(decodedUrl) ||
     /[?&](?:transcode|transcoded|is_transcoded)=(?:1|true|yes)\b/i.test(decodedUrl) ||
     /(?:^|\/|[_-])transcod(?:e|ed|ing)(?:\/|\?|$|[_-])/i.test(decodedUrl) ||
-    /(?:re-?encode|hls_transcode|x264_transcode)/i.test(decodedUrl) ||
-    /转码|转制|二次编码|压缩版|压制版|transcod(?:e|ed|ing)/i.test(hintText)
-  ) {
+    /(?:re-?encode|hls_transcode|x264_transcode)/i.test(decodedUrl);
+  if (urlIsTranscoded) {
     return 'transcoded';
   }
 
-  // Check original/source indicators (avoiding generic HTTP `origin=` header collisions).
-  if (
+  const urlIsOriginal =
     /[?&](?:category|type|mode|kind|profile|variant|src)=(?:original|raw|source)\b/i.test(decodedUrl) ||
     /[?&](?:is_original|original)=(?:1|true|yes)\b/i.test(decodedUrl) ||
-    /(?:^|\/)(?:original|raw|source)(?:\/|\?|$)/i.test(decodedUrl) ||
-    /原画|原始|源文件|未转码|直出原片|(?<![a-z])original(?![a-z])/i.test(hintText)
-  ) {
+    /(?:^|\/)(?:original|raw|source)(?:\/|\?|$)/i.test(decodedUrl);
+  if (urlIsOriginal) {
+    return 'original';
+  }
+
+  // 3. Fallback to display hints (serverLabel / statusText / lineName).
+  if (/转码|转制|二次编码|压缩版|压制版|transcod(?:e|ed|ing)/i.test(hintText)) {
+    return 'transcoded';
+  }
+
+  if (/原画|原始|源文件|未转码|直出原片|(?<![a-z])original(?![a-z])/i.test(hintText)) {
     return 'original';
   }
 
@@ -688,6 +694,64 @@ export function parseContentRangeTotalBytes(contentRange?: string | null): numbe
   if (!match) return null;
   const n = Number(match[1]);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export interface Http416RangeDiagnostic {
+  is416: boolean;
+  isMidStreamAnomaly: boolean;
+  requestedBytes: number | null;
+  totalBytes: number | null;
+  progressPct: number | null;
+}
+
+/**
+ * Inspects native proxy HTTP 416 error traces (e.g. `416[bytes=6752872604-|bytes *\/10866617343]`)
+ * to distinguish mid-stream CDN range rejections (start < total) from true EOF (start >= total).
+ */
+export function parseHttp416RangeDiagnostic(errorMsg?: string | null): Http416RangeDiagnostic {
+  const msg = (errorMsg || '').trim();
+  const is416 = /(?:^|[^\d])416(?:[^\d]|$)|OUT_OF_RANGE/i.test(msg);
+  if (!is416) {
+    return {
+      is416: false,
+      isMidStreamAnomaly: false,
+      requestedBytes: null,
+      totalBytes: null,
+      progressPct: null,
+    };
+  }
+  const traceMatch = /416\[\s*bytes\s*=\s*(\d+)-(?:\d*)\s*\|\s*bytes\s+(?:\*|\d+-\d+)\/(\d+)\s*\]/i.exec(msg);
+  if (traceMatch) {
+    const requestedBytes = Number(traceMatch[1]);
+    const totalBytes = Number(traceMatch[2]);
+    if (Number.isFinite(requestedBytes) && Number.isFinite(totalBytes) && totalBytes > 0) {
+      const isMidStreamAnomaly = requestedBytes >= 0 && requestedBytes < totalBytes;
+      const progressPct = Math.max(1, Math.min(99, Math.round((requestedBytes / totalBytes) * 100)));
+      return {
+        is416: true,
+        isMidStreamAnomaly,
+        requestedBytes,
+        totalBytes,
+        progressPct: isMidStreamAnomaly ? progressPct : 100,
+      };
+    }
+  }
+  if (/CDN\s*分片范围被拒/.test(msg)) {
+    return {
+      is416: true,
+      isMidStreamAnomaly: true,
+      requestedBytes: null,
+      totalBytes: null,
+      progressPct: null,
+    };
+  }
+  return {
+    is416: true,
+    isMidStreamAnomaly: false,
+    requestedBytes: null,
+    totalBytes: null,
+    progressPct: null,
+  };
 }
 
 export function buildWebViewDecodeErrorMessage(

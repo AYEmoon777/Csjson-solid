@@ -488,6 +488,20 @@ interface NativeBrowserPluginInterface {
     ok?: boolean;
     mode?: 'docked' | 'overlay';
   } | null>;
+  setFloatingPipDockState?: (options: {
+    front: boolean;
+    interactive: boolean;
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    fullHeight?: number;
+    offsetY?: number;
+    radiusDp?: number;
+    visible?: boolean;
+  }) => Promise<{
+    ok?: boolean;
+  } | null>;
   updateFloatingPipBounds?: (options: {
     x: number;
     y: number;
@@ -498,6 +512,8 @@ interface NativeBrowserPluginInterface {
     radiusDp?: number;
     visible: boolean;
     alpha?: number;
+    front?: boolean;
+    interactive?: boolean;
   }) => Promise<{
     ok?: boolean;
   } | null>;
@@ -609,7 +625,7 @@ interface NativeBrowserPluginInterface {
   }) => Promise<{ ok?: boolean; orientation?: string } | null>;
   addListener?: (
     eventName: string,
-    listenerFunc: (data: { downloaded?: number; total?: number; percent?: number }) => void
+    listenerFunc: (data: Record<string, unknown>) => void
   ) => Promise<{ remove: () => Promise<void> }>;
 }
 
@@ -1839,6 +1855,16 @@ export interface NativeDockRect {
   radiusDp?: number;
   visible: boolean;
   alpha?: number;
+  front?: boolean;
+  interactive?: boolean;
+}
+
+export interface NativeFloatingPipEvent {
+  action: 'bounds' | 'expand' | 'close';
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
 }
 
 export interface NativeFloatingPipResult {
@@ -2407,6 +2433,76 @@ export function updateNativeFloatingPipBounds(rect: NativeDockRect): void {
   } catch {
     // ignore transient bounds updates
   }
+}
+
+export async function setNativeFloatingPipDockState(options: {
+  front: boolean;
+  interactive: boolean;
+  dockRect?: NativeDockRect;
+}): Promise<boolean> {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.setFloatingPipDockState !== 'function') return false;
+  try {
+    const res = await plugin.setFloatingPipDockState({
+      front: options.front,
+      interactive: options.interactive,
+      ...(options.dockRect
+        ? {
+            x: options.dockRect.x,
+            y: options.dockRect.y,
+            width: options.dockRect.width,
+            height: options.dockRect.height,
+            fullHeight: options.dockRect.fullHeight,
+            offsetY: options.dockRect.offsetY,
+            radiusDp: options.dockRect.radiusDp,
+            visible: options.dockRect.visible,
+          }
+        : {}),
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export function addFloatingPipEventListener(
+  listener: (event: NativeFloatingPipEvent) => void
+): () => void {
+  const plugin = getNativeBrowserPlugin();
+  if (!plugin || typeof plugin.addListener !== 'function') {
+    return () => {};
+  }
+  let removed = false;
+  let handleRef: { remove: () => Promise<void> } | null = null;
+  void plugin
+    .addListener('floatingPipEvent', (raw) => {
+      if (removed || !raw) return;
+      const action = raw.action;
+      if (action !== 'bounds' && action !== 'expand' && action !== 'close') return;
+      listener({
+        action,
+        ...(typeof raw.x === 'number' && Number.isFinite(raw.x) ? { x: raw.x } : {}),
+        ...(typeof raw.y === 'number' && Number.isFinite(raw.y) ? { y: raw.y } : {}),
+        ...(typeof raw.width === 'number' && Number.isFinite(raw.width) ? { width: raw.width } : {}),
+        ...(typeof raw.height === 'number' && Number.isFinite(raw.height) ? { height: raw.height } : {}),
+      });
+    })
+    .then((handle) => {
+      if (removed) {
+        void handle.remove().catch(() => {});
+      } else {
+        handleRef = handle;
+      }
+    })
+    .catch(() => {});
+  return () => {
+    removed = true;
+    if (handleRef) {
+      const h = handleRef;
+      handleRef = null;
+      void h.remove().catch(() => {});
+    }
+  };
 }
 
 export async function controlNativeFloatingPip(

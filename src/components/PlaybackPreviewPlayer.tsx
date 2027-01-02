@@ -119,6 +119,7 @@ import {
   type CustomImportedFontRecord,
 } from '../lib/subtitleFonts';
 import {
+  addFloatingPipEventListener,
   controlNativeFloatingPip,
   getNativeOverlayStatus,
   isNativeAsrControlAvailable,
@@ -132,6 +133,7 @@ import {
   proxyAwareFetch,
   registerLocalStreamProxy,
   revealNativeFloatingPip,
+  setNativeFloatingPipDockState,
   setNativeFloatingPipMode,
   setNativeFloatingPipMuted,
   setNativeFloatingPipSubtitle,
@@ -154,6 +156,7 @@ import {
   formatContainerDisplayLabel,
   formatHumanFileSize,
   isWebViewUnsupportedContainer,
+  parseHttp416RangeDiagnostic,
   probeLoopbackStreamContainer,
   shouldProactivelySniffStreamContainer,
   shouldPromoteProbeToNativeExo,
@@ -212,6 +215,7 @@ interface PlaybackPreviewPlayerProps {
   forceFloating?: boolean;
   pinnedFloating?: boolean;
   allowDockHole?: boolean;
+  suspendFrontFloating?: boolean;
   onFloatingChange?: (floating: boolean, source: 'user' | 'auto') => void;
   onInlineHeightChange?: (heightPx: number) => void;
   dockSyncKey?: string;
@@ -312,6 +316,7 @@ export const PlaybackPreviewPlayer = forwardRef<
     forceFloating,
     pinnedFloating = false,
     allowDockHole = false,
+    suspendFrontFloating = false,
     onFloatingChange,
     onInlineHeightChange,
     dockSyncKey,
@@ -755,7 +760,12 @@ export const PlaybackPreviewPlayer = forwardRef<
     setDetectedMoovBytes(null);
     setProxyOverride('auto');
     setLoadingSlowHint(false);
-  }, [displayStreamUrl]);
+    if (!pendingMode && displayStreamUrl) {
+      setErrorMsg(null);
+      setStatus('loading');
+      setNativeBuffering(false);
+    }
+  }, [displayStreamUrl, pendingMode]);
 
   const nativeHttpAvailable = Boolean(getNativeHttpClient());
   const useCapacitorLoader =
@@ -792,13 +802,33 @@ export const PlaybackPreviewPlayer = forwardRef<
   const canLaunchPhoneOverlay =
     !pendingMode && nativeFloatingPipAvailable && /^https?:\/\//i.test(displayStreamUrl);
 
+  const modalAbovePlayer = suspendFrontFloating || showSubtitlePanel || showSubtitleHistory;
+  const inAppNativeMiniActive =
+    Boolean(useSingleNativeEngine) &&
+    inActivityDock &&
+    isFloating &&
+    !isFullscreen &&
+    !modalAbovePlayer &&
+    !pendingMode &&
+    !errorMsg &&
+    status === 'ready' &&
+    !isPhoneOverlayActive &&
+    !isYtTransitioning;
+  const inAppNativeMiniActiveRef = useRef(false);
+  inAppNativeMiniActiveRef.current = inAppNativeMiniActive;
+  const isYtTransitioningRef = useRef(false);
+  isYtTransitioningRef.current = isYtTransitioning;
+  const nativeFrontMotionRef = useRef(false);
+
   const inActivityHoleActive =
     useSingleNativeEngine &&
     allowDockHole &&
     inActivityDock &&
     !isPhoneOverlayActive &&
     !errorMsg &&
-    !pendingMode;
+    !pendingMode &&
+    !modalAbovePlayer &&
+    !inAppNativeMiniActive;
   const inActivityHoleActiveRef = useRef(false);
   inActivityHoleActiveRef.current = inActivityHoleActive;
 
@@ -877,18 +907,33 @@ export const PlaybackPreviewPlayer = forwardRef<
         applyNativeDockHoleCss(null);
         return;
       }
+      if (inAppNativeMiniActiveRef.current) {
+        applyNativeDockHoleCss(null);
+        return;
+      }
       const visState = dockVisualStateRef.current;
       const appVisible =
         inActivityDockRef.current ||
         typeof document === 'undefined' ||
         document.visibilityState === 'visible';
       const effectiveVisible = appVisible && rect.visible && visState.visible;
+      const wantFront =
+        rect.front === true ||
+        (nativeFrontMotionRef.current && inActivityDockRef.current && !isPhoneOverlayActiveRef.current);
       const mergedRect: NativeDockRect = {
         ...rect,
+        front: wantFront,
+        interactive: false,
         visible: effectiveVisible,
         alpha: effectiveVisible ? 1 : 0,
       };
-      if (inActivityHoleActiveRef.current && effectiveVisible && mergedRect.width > 4 && mergedRect.height > 4) {
+      if (
+        inActivityHoleActiveRef.current &&
+        !wantFront &&
+        effectiveVisible &&
+        mergedRect.width > 4 &&
+        mergedRect.height > 4
+      ) {
         applyNativeDockHoleCss({
           x: mergedRect.x,
           y: mergedRect.y,
@@ -899,7 +944,7 @@ export const PlaybackPreviewPlayer = forwardRef<
       } else {
         applyNativeDockHoleCss(null);
       }
-      const key = `${mergedRect.x},${mergedRect.y},${mergedRect.width},${mergedRect.height},${mergedRect.fullHeight},${mergedRect.offsetY},${mergedRect.radiusDp ?? 0},${mergedRect.visible ? 1 : 0}`;
+      const key = `${mergedRect.x},${mergedRect.y},${mergedRect.width},${mergedRect.height},${mergedRect.fullHeight},${mergedRect.offsetY},${mergedRect.radiusDp ?? 0},${mergedRect.visible ? 1 : 0},${wantFront ? 1 : 0}`;
       if (key === lastSentDockKeyRef.current) return;
       lastSentDockKeyRef.current = key;
       updateNativeFloatingPipBounds(mergedRect);
@@ -911,7 +956,12 @@ export const PlaybackPreviewPlayer = forwardRef<
   // (keeps video alpha strictly 1.0 while eliminating 240Hz touch-sample thrashing on Android WebView).
   const flushNativeBoundsMath = useCallback(
     (rect: NativeDockRect, immediate = false) => {
-      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
+      if (
+        !useSingleNativeEngine ||
+        isPhoneOverlayActiveRef.current ||
+        !nativeDockedStartedRef.current ||
+        inAppNativeMiniActiveRef.current
+      ) {
         if (nativeRectRafRef.current !== null) {
           window.cancelAnimationFrame(nativeRectRafRef.current);
           nativeRectRafRef.current = null;
@@ -950,32 +1000,50 @@ export const PlaybackPreviewPlayer = forwardRef<
         nativeRectRafRef.current = null;
       }
       pendingNativeRectRef.current = null;
-      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || !nativeDockedStartedRef.current) {
+      if (
+        !useSingleNativeEngine ||
+        isPhoneOverlayActiveRef.current ||
+        !nativeDockedStartedRef.current ||
+        inAppNativeMiniActiveRef.current
+      ) {
         applyNativeDockHoleCss(null);
         return;
       }
       const rect = computeDockRect();
-      if (inActivityHoleActiveRef.current && rect.visible && rect.width > 4 && rect.height > 4) {
+      const wantFront = nativeFrontMotionRef.current && inActivityDockRef.current;
+      const merged: NativeDockRect = {
+        ...rect,
+        front: wantFront,
+        interactive: false,
+      };
+      if (inActivityHoleActiveRef.current && !wantFront && merged.visible && merged.width > 4 && merged.height > 4) {
         applyNativeDockHoleCss({
-          x: rect.x,
-          y: rect.y,
-          width: rect.width,
-          height: rect.height,
-          radius: rect.radiusDp ?? 0,
+          x: merged.x,
+          y: merged.y,
+          width: merged.width,
+          height: merged.height,
+          radius: merged.radiusDp ?? 0,
         });
       } else {
         applyNativeDockHoleCss(null);
       }
-      const key = `${rect.x},${rect.y},${rect.width},${rect.height},${rect.fullHeight},${rect.offsetY},${rect.radiusDp ?? 0},${rect.visible ? 1 : 0}`;
+      const key = `${merged.x},${merged.y},${merged.width},${merged.height},${merged.fullHeight},${merged.offsetY},${merged.radiusDp ?? 0},${merged.visible ? 1 : 0},${wantFront ? 1 : 0}`;
       if (!force && key === lastSentDockKeyRef.current) return;
       lastSentDockKeyRef.current = key;
-      updateNativeFloatingPipBounds(rect);
+      updateNativeFloatingPipBounds(merged);
     },
     [useSingleNativeEngine, computeDockRect]
   );
 
   const scheduleDockedBoundsSync = useCallback(() => {
-    if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || isDraggingRef.current) return;
+    if (
+      !useSingleNativeEngine ||
+      isPhoneOverlayActiveRef.current ||
+      isDraggingRef.current ||
+      inAppNativeMiniActiveRef.current
+    ) {
+      return;
+    }
     if (boundsRafRef.current !== null) return;
     boundsRafRef.current = window.requestAnimationFrame(() => {
       boundsRafRef.current = null;
@@ -986,7 +1054,7 @@ export const PlaybackPreviewPlayer = forwardRef<
   // Runs a light rAF bounds-sync loop during mode switches so native ExoPlayer stays locked to the card frame
   const syncDockedBoundsBurst = useCallback(
     (durationMs = 260) => {
-      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current) return;
+      if (!useSingleNativeEngine || isPhoneOverlayActiveRef.current || inAppNativeMiniActiveRef.current) return;
       if (syncBurstRafRef.current !== null) {
         window.cancelAnimationFrame(syncBurstRafRef.current);
         syncBurstRafRef.current = null;
@@ -1740,6 +1808,10 @@ export const PlaybackPreviewPlayer = forwardRef<
           : 400;
       const startedAt = performance.now();
 
+      if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+        nativeFrontMotionRef.current = true;
+        applyNativeDockHoleCss(null);
+      }
       if (targetProgress === 1) {
         setIsFloating(false);
         hideControlsNow();
@@ -1841,6 +1913,10 @@ export const PlaybackPreviewPlayer = forwardRef<
             });
             onViewModeChangeRef.current?.('docked');
           }
+          nativeFrontMotionRef.current = false;
+          if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+            pushDockedBoundsNow(true);
+          }
         }
       };
       portraitAnimRafRef.current = window.requestAnimationFrame(step);
@@ -1853,6 +1929,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       applyYoutubeBaseLayout,
       applyYoutubeFrame,
       resolveYoutubeTopOffset,
+      useSingleNativeEngine,
+      pushDockedBoundsNow,
     ]
   );
 
@@ -1902,7 +1980,18 @@ export const PlaybackPreviewPlayer = forwardRef<
           onViewModeChangeRef.current?.('mini');
         }
         setIsYtTransitioning(false);
+        if (targetProgress === 0 || !inActivityDockRef.current) {
+          nativeFrontMotionRef.current = false;
+        }
+        if (targetProgress === 0 && useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+          pushDockedBoundsNow(true);
+        }
       };
+
+      if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+        nativeFrontMotionRef.current = true;
+        applyNativeDockHoleCss(null);
+      }
 
       if (Math.abs(targetProgress - startProgress) < 0.005) {
         applyYoutubeFrame(targetProgress, customRectSnapshot);
@@ -1946,6 +2035,8 @@ export const PlaybackPreviewPlayer = forwardRef<
       resolveYoutubeTopOffset,
       hideControlsNow,
       onFloatingChange,
+      useSingleNativeEngine,
+      pushDockedBoundsNow,
     ]
   );
 
@@ -2412,16 +2503,68 @@ export const PlaybackPreviewPlayer = forwardRef<
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [useSingleNativeEngine, displayStreamUrl, streamType, retryNonce, effectiveUseProxy]);
 
+  // Hand off floating mini-window touch drag / pinch / snap / HUD directly to native FloatingPipService
+  // when mounted inside MainActivity (120fps RenderThread drag, zero WebView clip-path thrashing, zero layer split).
+  const prevNativeMiniActiveRef = useRef(false);
+  useEffect(() => {
+    const wasActive = prevNativeMiniActiveRef.current;
+    prevNativeMiniActiveRef.current = inAppNativeMiniActive;
+    if (inAppNativeMiniActive) {
+      nativeFrontMotionRef.current = false;
+      endDockHoleDrag();
+      applyNativeDockHoleCss(null);
+      hideControlsNow();
+      const baseRect = computeDockRect();
+      const curPip = pipRectRef.current || ytCustomMiniRectRef.current;
+      const ar = aspectRatioRef.current || 16 / 9;
+      const dockRect: NativeDockRect =
+        curPip && curPip.width >= 120
+          ? {
+              x: Math.round(curPip.x),
+              y: Math.round(curPip.y),
+              width: Math.round(curPip.width),
+              height: Math.max(68, Math.round(curPip.width / ar)),
+              fullHeight: Math.max(68, Math.round(curPip.width / ar)),
+              offsetY: 0,
+              radiusDp: 14,
+              visible: true,
+              alpha: 1,
+            }
+          : {
+              ...baseRect,
+              radiusDp: 14,
+              visible: baseRect.width > 8 && baseRect.height > 8,
+              alpha: 1,
+            };
+      void setNativeFloatingPipDockState({
+        front: true,
+        interactive: true,
+        dockRect,
+      });
+    } else if (wasActive) {
+      const keepFront = isYtTransitioningRef.current && inActivityDockRef.current && !isPhoneOverlayActiveRef.current;
+      void setNativeFloatingPipDockState({
+        front: keepFront,
+        interactive: false,
+      });
+      if (!keepFront && useSingleNativeEngine && !isPhoneOverlayActiveRef.current) {
+        lastSentDockKeyRef.current = '';
+        scheduleDockedBoundsSync();
+      }
+    }
+  }, [inAppNativeMiniActive, useSingleNativeEngine, computeDockRect, hideControlsNow, scheduleDockedBoundsSync]);
+
   // Keep docked native ExoPlayer bounds & punch-hole synced (alpha strictly 1.0)
   useEffect(() => {
     if (!inActivityHoleActive) {
       applyNativeDockHoleCss(null);
     }
-    if (!useSingleNativeEngine || isPhoneOverlayActive) return;
+    if (!useSingleNativeEngine || isPhoneOverlayActive || inAppNativeMiniActive) return;
     pushDockedBoundsNow(true);
   }, [
     useSingleNativeEngine,
     inActivityHoleActive,
+    inAppNativeMiniActive,
     isPhoneOverlayActive,
     controlsVisible,
     showSubtitlePanel,
@@ -2521,6 +2664,8 @@ export const PlaybackPreviewPlayer = forwardRef<
   // WebView HLS / native <video> lifecycle (used in youtubeMode, Web/iOS, or when overlay permission isn't granted)
   useEffect(() => {
     if (useSingleNativeEngine || pendingMode) return;
+    setErrorMsg(null);
+    setStatus('loading');
     const video = videoRef.current;
     if (!video || !src) return;
     if (!/^https?:\/\//i.test(src) && !src.startsWith('/api/') && !src.startsWith('blob:')) {
@@ -2536,8 +2681,6 @@ export const PlaybackPreviewPlayer = forwardRef<
         : 0;
     const seedSeekKey = seedSeekSec > 0 ? `${src}::${rawSeedSeek}` : null;
     appliedSeekKeyRef.current = null;
-    setStatus('loading');
-    setErrorMsg(null);
     setWebPosSec(seedSeekSec);
     setWebDurSec(0);
     setWebIsLive(false);
@@ -3411,6 +3554,11 @@ export const PlaybackPreviewPlayer = forwardRef<
         expandedBottomPx: expBottom,
       });
 
+      if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+        nativeFrontMotionRef.current = true;
+        applyNativeDockHoleCss(null);
+      }
+
       const step = (now: number) => {
         const rawT = Math.min(1, (now - startedAt) / durationMs);
         const eased = 1 - Math.pow(1 - rawT, 3.2);
@@ -3438,11 +3586,15 @@ export const PlaybackPreviewPlayer = forwardRef<
           ytEnterAnimRafRef.current = window.requestAnimationFrame(step);
         } else {
           ytEnterAnimRafRef.current = null;
+          nativeFrontMotionRef.current = false;
           if (cardRef.current) {
             cardRef.current.style.opacity = '';
             cardRef.current.style.willChange = 'auto';
           }
           applyYoutubeFrame(0);
+          if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+            pushDockedBoundsNow(true);
+          }
         }
       };
       ytEnterAnimRafRef.current = window.requestAnimationFrame(step);
@@ -5270,6 +5422,10 @@ export const PlaybackPreviewPlayer = forwardRef<
       setPortraitPullProgress(progress: number) {
         if (!ytModeRef.current || isFullscreen || isFloating) return;
         stopMotionLoops();
+        if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+          nativeFrontMotionRef.current = true;
+          applyNativeDockHoleCss(null);
+        }
         applyPortraitFullscreenFrame(progress);
       },
       releasePortraitPull(velocityYPerMs: number) {
@@ -5418,6 +5574,42 @@ export const PlaybackPreviewPlayer = forwardRef<
       syncDockedBoundsBurst(280);
     }
   }
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const handleSelectInlineModeRef = useRef(handleSelectInlineMode);
+  handleSelectInlineModeRef.current = handleSelectInlineMode;
+
+  useEffect(() => {
+    if (!useSingleNativeEngine || !inActivityDock) return;
+    return addFloatingPipEventListener((ev) => {
+      if (
+        typeof ev.x === 'number' &&
+        typeof ev.y === 'number' &&
+        typeof ev.width === 'number' &&
+        ev.width >= 120
+      ) {
+        const synced: PipRect = {
+          x: Math.round(ev.x),
+          y: Math.round(ev.y),
+          width: Math.round(ev.width),
+        };
+        pipRectRef.current = synced;
+        if (ytModeRef.current) {
+          ytCustomMiniRectRef.current = synced;
+        }
+        savePreferredPipWidth(synced.width);
+      }
+      if (ev.action === 'expand') {
+        if (ytModeRef.current && useSingleNativeEngine && inActivityDockRef.current) {
+          nativeFrontMotionRef.current = true;
+        }
+        void handleSelectInlineModeRef.current();
+      } else if (ev.action === 'close') {
+        onCloseRef.current();
+      }
+    });
+  }, [useSingleNativeEngine, inActivityDock]);
 
   async function handleToggleSystemPip() {
     const video = videoRef.current;
@@ -6066,7 +6258,12 @@ export const PlaybackPreviewPlayer = forwardRef<
                   height: r.height,
                 };
               }
-              beginDockHoleDrag();
+              if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+                nativeFrontMotionRef.current = true;
+                applyNativeDockHoleCss(null);
+              } else {
+                beginDockHoleDrag();
+              }
               if (cardRef.current) {
                 cardRef.current.style.willChange = 'transform';
               }
@@ -6107,6 +6304,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 radiusDp: 0,
                 visible: liveW > 4 && liveH > 4,
                 alpha: 1,
+                front: inActivityDockRef.current,
               });
             }
           }
@@ -6148,8 +6346,12 @@ export const PlaybackPreviewPlayer = forwardRef<
           fsExitDragRef.current = null;
           isDraggingRef.current = false;
           endDockHoleDrag();
-          if (wasBoosted || !fsDrag) return;
+          if (wasBoosted || !fsDrag) {
+            nativeFrontMotionRef.current = false;
+            return;
+          }
           if (!fsDrag.active) {
+            nativeFrontMotionRef.current = false;
             if (performance.now() - startTime < 360) {
               handleVideoZoneTap(startX);
             }
@@ -6181,6 +6383,7 @@ export const PlaybackPreviewPlayer = forwardRef<
                 syncDockedBoundsBurst(260);
               }
               window.setTimeout(() => {
+                nativeFrontMotionRef.current = false;
                 if (videoWrapRef.current) {
                   videoWrapRef.current.style.transition = '';
                   videoWrapRef.current.style.transform = '';
@@ -6193,8 +6396,11 @@ export const PlaybackPreviewPlayer = forwardRef<
                   pushDockedBoundsNow(true);
                 }
               }, 210);
-            } else if (cardRef.current) {
-              cardRef.current.style.backgroundColor = '';
+            } else {
+              nativeFrontMotionRef.current = false;
+              if (cardRef.current) {
+                cardRef.current.style.backgroundColor = '';
+              }
             }
             if (ytModeRef.current) {
               const base = ytBaseRectRef.current;
@@ -6383,7 +6589,12 @@ export const PlaybackPreviewPlayer = forwardRef<
             isDraggingRef.current = true;
             ytVideoSuppressClickRef.current = true;
             hideControlsNow();
-            beginDockHoleDrag();
+            if (useSingleNativeEngine && inActivityDockRef.current && !isPhoneOverlayActiveRef.current) {
+              nativeFrontMotionRef.current = true;
+              applyNativeDockHoleCss(null);
+            } else {
+              beginDockHoleDrag();
+            }
             if (cardRef.current) {
               cardRef.current.style.willChange = 'transform';
             }
@@ -6564,14 +6775,29 @@ export const PlaybackPreviewPlayer = forwardRef<
               } text-white flex flex-col overflow-hidden focus:outline-none border-0 touch-none`
             : youtubeMode
               ? `fixed top-0 left-0 z-50 ${
-                  inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
+                  (inActivityHoleActive || inAppNativeMiniActive || (useSingleNativeEngine && inActivityDock)) &&
+                  status === 'ready'
+                    ? 'bg-transparent'
+                    : 'bg-black'
                 } text-white overflow-hidden border-0 focus:outline-none touch-none ${
-                  isFloating ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]' : ''
+                  isFloating && !(useSingleNativeEngine && inActivityDock && status === 'ready')
+                    ? 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]'
+                    : ''
+                } ${
+                  inAppNativeMiniActive || (useSingleNativeEngine && inActivityDock && status === 'ready' && isYtTransitioning)
+                    ? 'opacity-0 pointer-events-none'
+                    : ''
                 } ${ytEntering ? 'animate-sf-yt-dock-enter' : ''}`
               : isFloating
                 ? `fixed z-50 rounded-xl border-0 ${
-                    inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
-                  } text-white overflow-hidden shadow-[0_12px_32px_rgba(0,0,0,0.45)] focus:outline-none touch-none`
+                    (inActivityHoleActive || inAppNativeMiniActive) && status === 'ready'
+                      ? 'bg-transparent'
+                      : 'bg-black'
+                  } text-white overflow-hidden ${
+                    useSingleNativeEngine && inActivityDock && status === 'ready'
+                      ? ''
+                      : 'shadow-[0_12px_32px_rgba(0,0,0,0.45)]'
+                  } ${inAppNativeMiniActive ? 'opacity-0 pointer-events-none' : ''} focus:outline-none touch-none`
                 : `rounded-xl border-0 ${
                     inActivityHoleActive && status === 'ready' ? 'bg-transparent' : 'bg-black'
                   } text-white overflow-hidden focus:outline-none`
@@ -6603,8 +6829,8 @@ export const PlaybackPreviewPlayer = forwardRef<
         {errorMsg ? (
           <div
             className={`${
-              youtubeMode || isFullscreen ? 'h-full w-full overflow-y-auto' : 'w-full'
-            } p-3 sm:p-4 flex items-start gap-2.5 text-xs text-amber-200 bg-slate-900/95`}
+              youtubeMode || isFullscreen ? 'h-full w-full overflow-y-auto overscroll-contain' : 'w-full'
+            } p-3 sm:p-4 pb-5 flex items-start gap-2.5 text-xs text-amber-200 bg-slate-900/95`}
           >
             <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-2 min-w-0 flex-1">
@@ -6655,11 +6881,32 @@ export const PlaybackPreviewPlayer = forwardRef<
                   提示：大幅拖动进度条或单个分片传输中断时可能触发解析异常，点击下方重试将自动从上次进度继续播放。
                 </div>
               )}
-              {/416|OUT_OF_RANGE/i.test(errorMsg) && (
-                <div className="text-[11px] text-amber-200/85 leading-snug">
-                  提示：HTTP 416 表示请求的续播/拖动位置超出了当前直链的可访问字节范围（常见于续播时间接近片尾，或网盘 CDN 分段缓存截断/直链已过期）。建议先点「从头播放 (0:00)」或「重新抓流」。
-                </div>
-              )}
+              {(() => {
+                const diag = parseHttp416RangeDiagnostic(errorMsg);
+                if (!diag.is416) return null;
+                if (diag.isMidStreamAnomaly) {
+                  const posLabel =
+                    diag.requestedBytes !== null && diag.totalBytes !== null
+                      ? `约 ${diag.progressPct}%（${formatHumanFileSize(diag.requestedBytes)} / ${formatHumanFileSize(diag.totalBytes)}）`
+                      : '中段位置';
+                  return (
+                    <div
+                      data-testid="error-midstream-416-hint"
+                      className="text-[11px] text-amber-200/90 leading-snug"
+                    >
+                      提示：并非到达片尾，而是网盘 CDN 节点在{posLabel}处拒绝继续分段读取（HTTP 416）。长视频高偏移或高频小分片容易触发单节点连接/签名范围限制；建议优先点击「直连 CDN 重试」或「重新抓流」切换新节点继续观看。
+                    </div>
+                  );
+                }
+                return (
+                  <div
+                    data-testid="error-eof-416-hint"
+                    className="text-[11px] text-amber-200/85 leading-snug"
+                  >
+                    提示：HTTP 416 表示请求的续播/拖动位置超出了当前直链的可访问字节范围（常见于续播时间接近片尾或直链已过期）。建议点「从头播放 (0:00)」或「重新抓流」。
+                  </div>
+                );
+              })()}
               {!isFloating && (
                 <div className="space-y-1">
                   <div
@@ -6682,7 +6929,10 @@ export const PlaybackPreviewPlayer = forwardRef<
                 </div>
               )}
               <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                {nativeFloatingPipAvailable && !useSingleNativeEngine && /^https?:\/\//i.test(displayStreamUrl) && (
+                {nativeFloatingPipAvailable &&
+                  !useSingleNativeEngine &&
+                  !/@stream\.media|p416\[|CDN 分片范围被拒|ERROR_CODE_/i.test(errorMsg) &&
+                  /^https?:\/\//i.test(displayStreamUrl) && (
                   <button
                     type="button"
                     data-testid="preview-native-exo-fallback-btn"

@@ -146,6 +146,56 @@ public class NativeBrowserPlugin extends Plugin {
     private volatile long lastUpdateCleanupCheckAtMs = 0L;
     private final Object pluginRelayLock = new Object();
     private volatile WebViewStreamRelay pluginStreamRelay = null;
+    private FloatingPipService.DockEventListener dockEventListener = null;
+
+    private float getWebViewDensity() {
+        try {
+            if (getBridge() != null && getBridge().getWebView() != null) {
+                return getBridge().getWebView().getResources().getDisplayMetrics().density;
+            }
+            Context ctx = getContext();
+            if (ctx != null) {
+                return ctx.getResources().getDisplayMetrics().density;
+            }
+        } catch (Exception ignored) {
+        }
+        return 1f;
+    }
+
+    private void emitFloatingPipEvent(final String action, final int xPx, final int yPx, final int wPx, final int hPx) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    float density = Math.max(0.5f, getWebViewDensity());
+                    int originX = 0;
+                    int originY = 0;
+                    if (getBridge() != null && getBridge().getWebView() != null && getActivity() != null) {
+                        WebView wv = getBridge().getWebView();
+                        View content = getActivity().findViewById(android.R.id.content);
+                        if (content != null) {
+                            int[] wvLoc = new int[2];
+                            int[] hostLoc = new int[2];
+                            wv.getLocationInWindow(wvLoc);
+                            content.getLocationInWindow(hostLoc);
+                            originX = wvLoc[0] - hostLoc[0];
+                            originY = wvLoc[1] - hostLoc[1];
+                        }
+                    }
+                    JSObject ev = new JSObject();
+                    ev.put("action", action != null ? action : "");
+                    if (wPx > 0 && hPx > 0) {
+                        ev.put("x", (xPx - originX) / density);
+                        ev.put("y", (yPx - originY) / density);
+                        ev.put("width", wPx / density);
+                        ev.put("height", hPx / density);
+                    }
+                    notifyListeners("floatingPipEvent", ev);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
 
     private void registerActivityDockHost() {
         try {
@@ -157,6 +207,15 @@ public class NativeBrowserPlugin extends Plugin {
                     FloatingPipService.setDockHostStatic((ViewGroup) content, wv);
                 }
             }
+            if (dockEventListener == null) {
+                dockEventListener = new FloatingPipService.DockEventListener() {
+                    @Override
+                    public void onDockEvent(String action, int xPx, int yPx, int wPx, int hPx) {
+                        emitFloatingPipEvent(action, xPx, yPx, wPx, hPx);
+                    }
+                };
+            }
+            FloatingPipService.setDockEventListenerStatic(dockEventListener);
         } catch (Exception ignored) {
         }
     }
@@ -4421,7 +4480,10 @@ public class NativeBrowserPlugin extends Plugin {
     }
 
     @PluginMethod
-    public void updateFloatingPipBounds(PluginCall call) {
+    public void setFloatingPipDockState(PluginCall call) {
+        final boolean front = call.getBoolean("front", false);
+        final boolean interactive = call.getBoolean("interactive", false);
+        final boolean hasRect = call.hasOption("x") || call.hasOption("width");
         final double cssX = call.getDouble("x", 0.0);
         final double cssY = call.getDouble("y", 0.0);
         final double cssW = call.getDouble("width", 0.0);
@@ -4434,8 +4496,43 @@ public class NativeBrowserPlugin extends Plugin {
         Runnable apply = new Runnable() {
             @Override
             public void run() {
+                if (hasRect) {
+                    int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
+                    FloatingPipService.setDockLayerStateStatic(front, interactive, true, r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible);
+                } else {
+                    FloatingPipService.setDockLayerStateStatic(front, interactive, false, 0, 0, 0, 0, 0, 0, radiusDp, visible);
+                }
+            }
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            apply.run();
+        } else {
+            mainHandler.post(apply);
+        }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void updateFloatingPipBounds(PluginCall call) {
+        final double cssX = call.getDouble("x", 0.0);
+        final double cssY = call.getDouble("y", 0.0);
+        final double cssW = call.getDouble("width", 0.0);
+        final double cssH = call.getDouble("height", 0.0);
+        final double cssFullH = call.getDouble("fullHeight", cssH);
+        final double cssOffY = call.getDouble("offsetY", 0.0);
+        final int radiusDp = Math.max(0, call.getInt("radiusDp", 0));
+        final boolean visible = call.getBoolean("visible", true);
+        final boolean front = call.getBoolean("front", false);
+        final boolean interactive = call.getBoolean("interactive", false);
+        final boolean hasLayerFlags = call.hasOption("front") || call.hasOption("interactive");
+
+        Runnable apply = new Runnable() {
+            @Override
+            public void run() {
                 int[] r = computeScreenDockRect(cssX, cssY, cssW, cssH, cssFullH, cssOffY);
-                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, 1.0f);
+                FloatingPipService.updateDockedBoundsStatic(r[0], r[1], r[2], r[3], r[4], r[5], radiusDp, visible, 1.0f, front, interactive, hasLayerFlags);
             }
         };
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
@@ -5263,6 +5360,10 @@ public class NativeBrowserPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         try {
+            if (dockEventListener != null) {
+                FloatingPipService.clearDockEventListenerStatic(dockEventListener);
+                dockEventListener = null;
+            }
             Activity activity = getActivity();
             if (activity != null) {
                 View content = activity.findViewById(android.R.id.content);

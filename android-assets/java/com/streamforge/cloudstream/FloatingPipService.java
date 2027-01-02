@@ -204,9 +204,10 @@ public class FloatingPipService extends Service {
     private static final Pattern URI_ATTR_PATTERN = Pattern.compile("(URI\\s*=\\s*\")([^\"]+)(\")", Pattern.CASE_INSENSITIVE);
     private static final Pattern RANGE_BYTES_PATTERN = Pattern.compile("bytes\\s*=\\s*(\\d+)-(\\d*)", Pattern.CASE_INSENSITIVE);
     private static final Pattern CONTENT_RANGE_SPAN_PATTERN = Pattern.compile("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
+    private static final Pattern CONTENT_RANGE_TOTAL_PATTERN = Pattern.compile("(?i)^bytes\\s+(?:\\*|\\d+-\\d+)/(\\d+)");
     private static final long PROGRESSIVE_PARALLEL_MIN_BYTES = 4L * 1024L * 1024L;
-    private static final int PROGRESSIVE_PARALLEL_CHUNK_SIZE = 512 * 1024;
-    private static final int PROGRESSIVE_PARALLEL_WORKERS = 3;
+    private static final int PROGRESSIVE_PARALLEL_CHUNK_SIZE = 2 * 1024 * 1024;
+    private static final int PROGRESSIVE_PARALLEL_WORKERS = 2;
     private static final int PROGRESSIVE_PARALLEL_WINDOW_SLOTS = 5;
     private static final int PROGRESSIVE_PARALLEL_MAX_RETRIES = 2;
 
@@ -271,6 +272,32 @@ public class FloatingPipService extends Service {
     private static WeakReference<ViewGroup> sDockHostRef = null;
     private static WeakReference<WebView> sDockWebViewRef = null;
     private static volatile boolean sWebViewBgMadeTransparent = false;
+
+    public interface DockEventListener {
+        void onDockEvent(String action, int xPx, int yPx, int wPx, int hPx);
+    }
+
+    private static volatile DockEventListener sDockEventListener = null;
+
+    public static void setDockEventListenerStatic(DockEventListener listener) {
+        sDockEventListener = listener;
+    }
+
+    public static void clearDockEventListenerStatic(DockEventListener listener) {
+        if (sDockEventListener == listener) {
+            sDockEventListener = null;
+        }
+    }
+
+    private static void emitDockEventStatic(String action, int xPx, int yPx, int wPx, int hPx) {
+        DockEventListener l = sDockEventListener;
+        if (l != null) {
+            try {
+                l.onDockEvent(action, xPx, yPx, wPx, hPx);
+            } catch (Exception ignored) {
+            }
+        }
+    }
 
     public static void setDockHostStatic(final ViewGroup host, final WebView webView) {
         sDockHostRef = host != null ? new WeakReference<>(host) : null;
@@ -808,18 +835,89 @@ public class FloatingPipService extends Service {
             final boolean visible,
             final float alpha
     ) {
+        return updateDockedBoundsStatic(x, y, width, height, fullHeight, offsetY, radiusDp, visible, alpha, false, false, false);
+    }
+
+    public static boolean updateDockedBoundsStatic(
+            final int x,
+            final int y,
+            final int width,
+            final int height,
+            final int fullHeight,
+            final int offsetY,
+            final int radiusDp,
+            final boolean visible,
+            final float alpha,
+            final boolean front,
+            final boolean interactive,
+            final boolean hasLayerFlags
+    ) {
         final FloatingPipService inst = sInstance;
         if (inst == null || !sRunning) return false;
         if (Looper.myLooper() == Looper.getMainLooper()) {
+            if (hasLayerFlags) {
+                inst.applyHostLayerState(front, interactive);
+            }
             inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, 1f);
             return true;
         }
         inst.mainHandler.post(new Runnable() {
             @Override
             public void run() {
+                if (hasLayerFlags) {
+                    inst.applyHostLayerState(front, interactive);
+                }
                 inst.applyDockedBounds(x, y, width, height, fullHeight, offsetY, radiusDp, visible, 1f);
             }
         });
+        return true;
+    }
+
+    public static boolean setDockLayerStateStatic(
+            final boolean front,
+            final boolean interactive,
+            final boolean hasRect,
+            final int x,
+            final int y,
+            final int width,
+            final int height,
+            final int fullHeight,
+            final int offsetY,
+            final int radiusDp,
+            final boolean visible
+    ) {
+        final FloatingPipService inst = sInstance;
+        if (inst == null || !sRunning) return false;
+        Runnable r = new Runnable() {
+            @Override
+            public void run() {
+                inst.isHostDragging = false;
+                if (hasRect && width > 4 && height > 4) {
+                    inst.dockX = x;
+                    inst.dockY = y;
+                    inst.dockW = width;
+                    inst.dockH = height;
+                    inst.dockFullH = fullHeight > 0 ? fullHeight : height;
+                    inst.dockOffsetY = offsetY;
+                    inst.dockRadiusDp = Math.max(0, radiusDp);
+                    inst.dockVisible = visible;
+                    inst.currentWidthPx = width;
+                }
+                inst.applyHostLayerState(front, interactive);
+                if (inst.isDockedMode && inst.mountedInActivity) {
+                    inst.applyDockedBounds(
+                            inst.dockX, inst.dockY, inst.dockW, inst.dockH,
+                            inst.dockFullH, inst.dockOffsetY, inst.dockRadiusDp,
+                            inst.dockVisible, 1f
+                    );
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            r.run();
+        } else {
+            inst.mainHandler.post(r);
+        }
         return true;
     }
 
@@ -1149,9 +1247,13 @@ public class FloatingPipService extends Service {
     private int lastWmH = Integer.MIN_VALUE;
     private int lastWmFlags = Integer.MIN_VALUE;
     private boolean mountedInActivity = false;
+    private boolean dockFront = false;
+    private boolean dockInteractive = false;
+    private volatile boolean isHostDragging = false;
     private int lastHostW = Integer.MIN_VALUE;
     private int lastHostH = Integer.MIN_VALUE;
     private int lastHostRadiusDp = -1;
+    private boolean lastHostBordered = false;
 
     // Saved screen-top overlay position/size so re-detaching returns seamlessly
     private boolean hasSavedOverlayRect = false;
@@ -1561,6 +1663,10 @@ public class FloatingPipService extends Service {
 
     private void handleReturnToAppAction() {
         syncPlayerTelemetry();
+        if (mountedInActivity && dockInteractive) {
+            emitDockEventStatic("expand", dockX, dockY, dockW, dockH);
+            return;
+        }
         launchMainActivity();
         // ONLY dock seamlessly back when the host page actually runs the single-engine docked architecture!
         // In youtubeMode / dual-player mode (allowDockMode == false), docking would leave an untouchable
@@ -1825,7 +1931,16 @@ public class FloatingPipService extends Service {
     }
 
     private void detachFromActivityHostAndRestoreWebView() {
+        dockFront = false;
+        dockInteractive = false;
+        isHostDragging = false;
+        lastHostBordered = false;
         if (rootView != null && mountedInActivity) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                rootView.setTranslationZ(0f);
+                rootView.setElevation(0f);
+            }
+            rootView.setClickable(false);
             ViewParent p = rootView.getParent();
             if (p instanceof ViewGroup) {
                 try {
@@ -1913,6 +2028,81 @@ public class FloatingPipService extends Service {
         }
     }
 
+    private void applyHostLayerState(boolean front, boolean interactive) {
+        dockFront = front || interactive;
+        boolean prevInteractive = dockInteractive;
+        dockInteractive = interactive;
+        if (!interactive) {
+            isHostDragging = false;
+        }
+        if (rootView == null || !mountedInActivity || !isDockedMode) return;
+        boolean effFront = dockFront && !isWarmingUp;
+        boolean effInteractive = dockInteractive && !isWarmingUp;
+        rootView.setClickable(effInteractive);
+        rootView.setFocusable(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            float frontZ = 0f;
+            if (effFront) {
+                ViewGroup host = getLiveDockHost();
+                float maxSiblingZ = 0f;
+                if (host != null) {
+                    for (int i = 0; i < host.getChildCount(); i++) {
+                        View c = host.getChildAt(i);
+                        if (c != null && c != rootView) {
+                            maxSiblingZ = Math.max(maxSiblingZ, c.getZ());
+                        }
+                    }
+                }
+                frontZ = maxSiblingZ + dp(8);
+            }
+            rootView.setElevation(effInteractive ? dp(12) : (effFront && dockRadiusDp > 2 ? dp(6) : 0f));
+            rootView.setTranslationZ(effFront ? frontZ : 0f);
+            rootView.setClipToOutline(true);
+        }
+        // Only reveal WebView background transparency when a docked layer actually sits BELOW WebView
+        setDockWebViewTransparentStatic(!effFront);
+        if (effInteractive) {
+            if (!lastHostBordered) {
+                int r = Math.max(14, dockRadiusDp);
+                rootView.setBackground(roundedBg(Color.BLACK, Color.parseColor("#40FFFFFF"), r));
+                lastHostBordered = true;
+                lastHostRadiusDp = r;
+                lastAppliedRadiusDp = r;
+            }
+            if (progressBar != null) {
+                progressBar.setVisibility(View.VISIBLE);
+            }
+            if (loadingSpinner != null) {
+                loadingSpinner.setVisibility((!sReady && sLastError.isEmpty()) ? View.VISIBLE : View.GONE);
+            }
+            updateRatioLabel();
+            updateMuteButton();
+            updatePlayPauseButton();
+            updateProgressBar();
+        } else if (prevInteractive) {
+            if (lastHostBordered) {
+                int r = Math.max(0, dockRadiusDp);
+                rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, r));
+                lastHostBordered = false;
+                lastHostRadiusDp = r;
+                lastAppliedRadiusDp = r;
+            }
+            if (hudLayer != null) {
+                hudLayer.animate().cancel();
+                hudLayer.setAlpha(0f);
+                hudLayer.setVisibility(View.GONE);
+            }
+            isHudVisible = false;
+            mainHandler.removeCallbacks(hideHudRunnable);
+            if (progressBar != null) {
+                progressBar.setVisibility(View.GONE);
+            }
+            if (loadingSpinner != null) {
+                loadingSpinner.setVisibility(View.GONE);
+            }
+        }
+    }
+
     private void applyHostFrame(int x, int y, int width, int height, int radiusDp) {
         if (rootView == null || !mountedInActivity) return;
         int w = Math.max(1, width);
@@ -1935,11 +2125,17 @@ public class FloatingPipService extends Service {
         if (Math.abs(rootView.getTranslationY() - y) > 0.1f) {
             rootView.setTranslationY(y);
         }
-        int targetRadius = Math.max(0, radiusDp);
-        if (lastHostRadiusDp != targetRadius) {
-            rootView.setBackground(roundedBg(Color.BLACK, Color.TRANSPARENT, targetRadius));
+        int targetRadius = dockInteractive ? Math.max(14, radiusDp) : Math.max(0, radiusDp);
+        boolean wantBorder = dockInteractive;
+        if (lastHostRadiusDp != targetRadius || lastHostBordered != wantBorder) {
+            rootView.setBackground(roundedBg(
+                    Color.BLACK,
+                    wantBorder ? Color.parseColor("#40FFFFFF") : Color.TRANSPARENT,
+                    targetRadius
+            ));
             lastHostRadiusDp = targetRadius;
             lastAppliedRadiusDp = targetRadius;
+            lastHostBordered = wantBorder;
         }
     }
 
@@ -2061,6 +2257,9 @@ public class FloatingPipService extends Service {
         ensureCorrectParentForCurrentMode();
 
         if (mountedInActivity) {
+            if (isHostDragging) {
+                return;
+            }
             boolean showNow = visible && width > 4 && height > 4;
             if (!showNow) {
                 if (rootView.getVisibility() != View.GONE) {
@@ -2089,6 +2288,7 @@ public class FloatingPipService extends Service {
                 }
             }
             currentWidthPx = width;
+            applyHostLayerState(dockFront, dockInteractive);
             applyHostFrame(x, y, width, height, dockRadiusDp);
             return;
         }
@@ -2964,6 +3164,32 @@ public class FloatingPipService extends Service {
                     drainAndDisconnect(retry.conn);
                 }
             }
+        } else if (res.status == 416) {
+            long reqStart = parseRequestedRangeStart(effectiveRange);
+            long totalLen = parseContentRangeTotal(res.conn.getHeaderField("Content-Range"));
+            boolean isMidFile416 = reqStart >= 0L && (totalLen <= 0L || reqStart < totalLen);
+            if (isMidFile416) {
+                long spanEnd = (totalLen > 0L)
+                        ? Math.min(totalLen - 1L, reqStart + (long) PROGRESSIVE_PARALLEL_CHUNK_SIZE - 1L)
+                        : (reqStart + (long) PROGRESSIVE_PARALLEL_CHUNK_SIZE - 1L);
+                String boundedRange = "bytes=" + reqStart + "-" + spanEnd;
+                int[] fallbackModes = new int[]{ startMode, 5, 1, 0, 2, 3, 6 };
+                for (int i = 0; i < fallbackModes.length; i++) {
+                    int m = fallbackModes[i];
+                    if (i > 0 && m == startMode) continue;
+                    HttpResult retry = openUpstreamWithMode(initialUrl, boundedRange, m);
+                    if (retry != null && retry.conn != null) {
+                        if (retry.status >= 200 && retry.status < 400) {
+                            drainAndDisconnect(res.conn);
+                            res = retry;
+                            effectiveRange = boundedRange;
+                            if (!hostKey.isEmpty()) winningHeaderModeByHost.put(hostKey, m);
+                            break;
+                        }
+                        drainAndDisconnect(retry.conn);
+                    }
+                }
+            }
         } else if (res.status >= 200 && res.status < 400 && !hostKey.isEmpty()) {
             winningHeaderModeByHost.put(hostKey, startMode);
         }
@@ -2995,7 +3221,17 @@ public class FloatingPipService extends Service {
                     String respCrLabel = (respCr != null && !respCr.trim().isEmpty())
                             ? respCr.trim()
                             : "none";
-                    lastProxyError = "CDN HTTP 416（请求位置超出当前直链可访问范围）";
+                    long reqStart = parseRequestedRangeStart(effectiveRange);
+                    long totalLen = parseContentRangeTotal(respCr);
+                    if (reqStart >= 0L && totalLen > 0L && reqStart < totalLen) {
+                        lastProxyError = "CDN 分片范围被拒 (HTTP 416 · 已请求 "
+                                + formatCompactByteSize(reqStart)
+                                + " / 总 "
+                                + formatCompactByteSize(totalLen)
+                                + ")";
+                    } else {
+                        lastProxyError = "CDN HTTP 416（请求位置超出当前直链可访问范围）";
+                    }
                     lastProxyTrace = "416[" + reqRangeLabel + "|" + respCrLabel + "]@" + fileName;
                 } else {
                     lastProxyError = isCfBlock
@@ -3195,7 +3431,7 @@ public class FloatingPipService extends Service {
                         Integer learned = !hostKey.isEmpty() ? winningHeaderModeByHost.get(hostKey) : null;
                         int headerMode = (learned != null && learned >= 0 && learned <= 6) ? learned : startMode;
                         parallelTookConn = true;
-                        streamProgressiveParallel(finalUrl, headerMode, in, conn, streamStart, streamEnd, out);
+                        streamProgressiveParallel(initialUrl, finalUrl, headerMode, in, conn, streamStart, streamEnd, out);
                         return;
                     }
                 }
@@ -3243,7 +3479,38 @@ public class FloatingPipService extends Service {
         return null;
     }
 
+    private static long parseRequestedRangeStart(String rangeHeader) {
+        if (rangeHeader == null || rangeHeader.isEmpty()) return -1L;
+        Matcher m = RANGE_BYTES_PATTERN.matcher(rangeHeader.trim());
+        if (m.find()) {
+            try {
+                return Long.parseLong(m.group(1));
+            } catch (NumberFormatException ignored) {}
+        }
+        return -1L;
+    }
+
+    private static long parseContentRangeTotal(String contentRange) {
+        if (contentRange == null || contentRange.isEmpty()) return -1L;
+        Matcher m = CONTENT_RANGE_TOTAL_PATTERN.matcher(contentRange.trim());
+        if (m.find()) {
+            try {
+                return Long.parseLong(m.group(1));
+            } catch (NumberFormatException ignored) {}
+        }
+        return -1L;
+    }
+
+    private static String formatCompactByteSize(long bytes) {
+        if (bytes < 1024L * 1024L) return Math.max(1L, bytes / 1024L) + "KB";
+        if (bytes < 1024L * 1024L * 1024L) {
+            return String.format(Locale.US, "%.1fMB", bytes / (1024.0 * 1024.0));
+        }
+        return String.format(Locale.US, "%.2fGB", bytes / (1024.0 * 1024.0 * 1024.0));
+    }
+
     private void streamProgressiveParallel(
+            final String initialUrl,
             final String finalUrl,
             final int headerMode,
             final BufferedInputStream firstConnIn,
@@ -3261,6 +3528,7 @@ public class FloatingPipService extends Service {
         final AtomicLong writeCursorChunk = new AtomicLong(0L);
         final AtomicLong nextFetchChunk = new AtomicLong(1L);
         final AtomicReference<IOException> workerError = new AtomicReference<>(null);
+        final AtomicReference<String> activeEdgeUrlRef = new AtomicReference<>(finalUrl);
 
         final Runnable workerTask = new Runnable() {
             @Override
@@ -3293,7 +3561,8 @@ public class FloatingPipService extends Service {
                     int expectedLen = (int) (chunkEnd - chunkStart + 1L);
                     try {
                         byte[] data = fetchProgressiveRangeChunkWithRetry(
-                                finalUrl,
+                                initialUrl,
+                                activeEdgeUrlRef,
                                 headerMode,
                                 chunkStart,
                                 chunkEnd,
@@ -3355,7 +3624,8 @@ public class FloatingPipService extends Service {
 
             if (!cancelled.get() && firstDone < firstTarget) {
                 byte[] rem = fetchProgressiveRangeChunkWithRetry(
-                        finalUrl,
+                        initialUrl,
+                        activeEdgeUrlRef,
                         headerMode,
                         streamStart + firstDone,
                         firstChunkEnd,
@@ -3410,7 +3680,8 @@ public class FloatingPipService extends Service {
     }
 
     private byte[] fetchProgressiveRangeChunkWithRetry(
-            String finalUrl,
+            String initialUrl,
+            AtomicReference<String> activeEdgeUrlRef,
             int headerMode,
             long startByte,
             long endByte,
@@ -3423,7 +3694,11 @@ public class FloatingPipService extends Service {
             if (cancelled.get()) {
                 throw new IOException("Cancelled");
             }
-            HttpResult chunkRes = openUpstreamWithMode(finalUrl, rangeVal, headerMode);
+            String edgeUrl = activeEdgeUrlRef.get();
+            boolean useInitialRedirect = (attempt > 0 && initialUrl != null && !initialUrl.isEmpty() && !initialUrl.equals(edgeUrl));
+            String reqUrl = useInitialRedirect ? initialUrl : edgeUrl;
+            int reqMode = (attempt >= PROGRESSIVE_PARALLEL_MAX_RETRIES && headerMode != 5) ? 5 : headerMode;
+            HttpResult chunkRes = openUpstreamWithMode(reqUrl, rangeVal, reqMode);
             if (chunkRes == null || chunkRes.conn == null) {
                 lastErr = new IOException("Range chunk timeout");
                 if (attempt < PROGRESSIVE_PARALLEL_MAX_RETRIES) {
@@ -3440,17 +3715,40 @@ public class FloatingPipService extends Service {
             try {
                 if (chunkRes.status == 416) {
                     String respCr = chunkConn.getHeaderField("Content-Range");
-                    lastProxyError = "CDN HTTP 416（并发分片超出当前直链可访问范围）";
+                    long totalLen = parseContentRangeTotal(respCr);
+                    boolean isMidFile416 = totalLen <= 0L || startByte < totalLen;
+                    lastProxyError = (isMidFile416 && totalLen > 0L)
+                            ? "CDN 分片范围被拒 (HTTP 416 · 已请求 "
+                                + formatCompactByteSize(startByte)
+                                + " / 总 "
+                                + formatCompactByteSize(totalLen)
+                                + ")"
+                            : "CDN HTTP 416（并发分片超出当前直链可访问范围）";
                     lastProxyTrace = "p416[" + rangeVal + "|" + (respCr != null ? respCr.trim() : "none") + "]";
+                    if (isMidFile416 && attempt < PROGRESSIVE_PARALLEL_MAX_RETRIES && initialUrl != null && !initialUrl.isEmpty()) {
+                        activeEdgeUrlRef.set(initialUrl);
+                        lastErr = new IOException("Upstream HTTP 416 Range Not Satisfiable");
+                        continue;
+                    }
                     throw new IOException("Upstream HTTP 416 Range Not Satisfiable");
                 }
                 if (chunkRes.status != 206) {
                     IOException codeErr = new IOException("Expected HTTP 206 for Range chunk, got " + chunkRes.status);
-                    if (chunkRes.status < 500 && chunkRes.status != 429) {
+                    boolean retryViaInitial = (chunkRes.status == 403 || chunkRes.status == 410)
+                            && attempt < PROGRESSIVE_PARALLEL_MAX_RETRIES
+                            && initialUrl != null
+                            && !initialUrl.equals(reqUrl);
+                    if (!retryViaInitial && chunkRes.status < 500 && chunkRes.status != 429) {
                         throw codeErr;
+                    }
+                    if (retryViaInitial) {
+                        activeEdgeUrlRef.set(initialUrl);
                     }
                     lastErr = codeErr;
                     continue;
+                }
+                if (chunkRes.finalUrl != null && !chunkRes.finalUrl.isEmpty() && !chunkRes.finalUrl.equals(edgeUrl)) {
+                    activeEdgeUrlRef.set(chunkRes.finalUrl);
                 }
                 chunkIn = chunkConn.getInputStream();
                 byte[] outBuf = new byte[expectedLen];
@@ -3468,8 +3766,9 @@ public class FloatingPipService extends Service {
                 return outBuf;
             } catch (IOException ex) {
                 lastErr = ex;
-                if (cancelled.get() || ex.getMessage() != null && ex.getMessage().contains("416")
-                        || attempt >= PROGRESSIVE_PARALLEL_MAX_RETRIES) {
+                boolean isFatal416 = ex.getMessage() != null && ex.getMessage().contains("416")
+                        && attempt >= PROGRESSIVE_PARALLEL_MAX_RETRIES;
+                if (cancelled.get() || isFatal416 || attempt >= PROGRESSIVE_PARALLEL_MAX_RETRIES) {
                     throw ex;
                 }
                 try {
@@ -4569,12 +4868,26 @@ public class FloatingPipService extends Service {
         scaleDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
-                if (detector == null || isDockedMode) return false;
+                if (detector == null || (isDockedMode && !dockInteractive)) return false;
                 float scale = detector.getScaleFactor();
                 int nextW = Math.round(currentWidthPx * scale);
-                int centerX = wmParams.x + currentWidthPx / 2;
-                applyOverlayWidth(nextW, centerX - nextW / 2, wmParams.y);
+                if (mountedInActivity && dockInteractive) {
+                    isHostDragging = true;
+                    int centerX = dockX + currentWidthPx / 2;
+                    applyHostMiniWidth(nextW, centerX - nextW / 2, dockY);
+                } else {
+                    int centerX = wmParams.x + currentWidthPx / 2;
+                    applyOverlayWidth(nextW, centerX - nextW / 2, wmParams.y);
+                }
                 return true;
+            }
+
+            @Override
+            public void onScaleEnd(ScaleGestureDetector detector) {
+                if (mountedInActivity && dockInteractive) {
+                    isHostDragging = false;
+                    emitDockEventStatic("bounds", dockX, dockY, dockW, dockH);
+                }
             }
         });
         attachVideoTouchListener(rootView);
@@ -4634,6 +4947,7 @@ public class FloatingPipService extends Service {
             @Override
             public void onClick(View v) {
                 syncPlayerTelemetry();
+                emitDockEventStatic("close", dockX, dockY, dockW, dockH);
                 dismissAndStop();
             }
         });
@@ -4822,7 +5136,7 @@ public class FloatingPipService extends Service {
     }
 
     private void setHudVisible(boolean visible, boolean animate) {
-        if (hudLayer == null || isDockedMode) return;
+        if (hudLayer == null || (isDockedMode && !dockInteractive)) return;
         isHudVisible = visible;
         mainHandler.removeCallbacks(hideHudRunnable);
         hudLayer.animate().cancel();
@@ -4855,7 +5169,7 @@ public class FloatingPipService extends Service {
     }
 
     private void scheduleHudAutoHide() {
-        if (isDockedMode) return;
+        if (isDockedMode && !dockInteractive) return;
         mainHandler.removeCallbacks(hideHudRunnable);
         if (exoPlayer != null && exoPlayer.isPlaying()) {
             mainHandler.postDelayed(hideHudRunnable, HUD_AUTO_HIDE_MS);
@@ -4920,11 +5234,12 @@ public class FloatingPipService extends Service {
             private int startX, startY;
             private float touchX, touchY;
             private boolean dragged = false;
+            private boolean hostModeAtDown = false;
             private long lastTapMs = 0L;
 
             @Override
             public boolean onTouch(View v, MotionEvent event) {
-                if (isDockedMode) return false;
+                if (isDockedMode && !dockInteractive) return false;
                 if (scaleDetector != null) {
                     scaleDetector.onTouchEvent(event);
                     if (scaleDetector.isInProgress()) {
@@ -4937,8 +5252,14 @@ public class FloatingPipService extends Service {
                     case MotionEvent.ACTION_DOWN:
                         cancelSizeAnimator();
                         cancelMorphAnimator();
-                        startX = wmParams.x;
-                        startY = wmParams.y;
+                        hostModeAtDown = (mountedInActivity && dockInteractive);
+                        if (hostModeAtDown) {
+                            startX = dockX;
+                            startY = dockY;
+                        } else {
+                            startX = wmParams.x;
+                            startY = wmParams.y;
+                        }
                         touchX = event.getRawX();
                         touchY = event.getRawY();
                         dragged = false;
@@ -4948,13 +5269,23 @@ public class FloatingPipService extends Service {
                         float dy = event.getRawY() - touchY;
                         if (!dragged && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) {
                             dragged = true;
+                            if (hostModeAtDown) {
+                                isHostDragging = true;
+                            }
                         }
                         if (dragged) {
-                            clampAndUpdatePosition(Math.round(startX + dx), Math.round(startY + dy));
+                            if (hostModeAtDown) {
+                                clampAndUpdateHostMiniPosition(Math.round(startX + dx), Math.round(startY + dy));
+                            } else {
+                                clampAndUpdatePosition(Math.round(startX + dx), Math.round(startY + dy));
+                            }
                         }
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        if (hostModeAtDown) {
+                            isHostDragging = false;
+                        }
                         if (!dragged) {
                             long now = System.currentTimeMillis();
                             if (now - lastTapMs < 270L) {
@@ -4977,23 +5308,33 @@ public class FloatingPipService extends Service {
     }
 
     private void snapHorizontallyIfClose() {
-        if (wmParams == null || isDockedMode) return;
+        final boolean hostSnap = (mountedInActivity && dockInteractive);
+        if (wmParams == null || (isDockedMode && !dockInteractive)) return;
         DisplayMetrics dm = getResources().getDisplayMetrics();
+        ViewGroup host = hostSnap ? getLiveDockHost() : null;
+        int boundW = (host != null && host.getWidth() > 0) ? host.getWidth() : dm.widthPixels;
+        int curX = hostSnap ? dockX : wmParams.x;
+        final int curW = hostSnap ? Math.max(1, dockW) : currentWidthPx;
         int margin = dp(SAFE_MARGIN_DP);
         int snapZone = dp(40);
-        int leftDist = wmParams.x - margin;
-        int rightDist = (dm.widthPixels - margin) - (wmParams.x + currentWidthPx);
-        int targetX = wmParams.x;
+        int leftDist = curX - margin;
+        int rightDist = (boundW - margin) - (curX + curW);
+        int targetX = curX;
         if (leftDist < snapZone && leftDist <= rightDist) {
             targetX = margin;
         } else if (rightDist < snapZone) {
-            targetX = dm.widthPixels - margin - currentWidthPx;
+            targetX = boundW - margin - curW;
         }
-        if (targetX == wmParams.x) return;
+        if (targetX == curX) {
+            if (hostSnap) {
+                emitDockEventStatic("bounds", dockX, dockY, dockW, dockH);
+            }
+            return;
+        }
 
-        final int startX = wmParams.x;
+        final int startX = curX;
         final int endX = targetX;
-        final int fixedY = wmParams.y;
+        final int fixedY = hostSnap ? dockY : wmParams.y;
         cancelSizeAnimator();
         sizeAnimator = ValueAnimator.ofInt(startX, endX);
         sizeAnimator.setDuration(180L);
@@ -5001,9 +5342,22 @@ public class FloatingPipService extends Service {
         sizeAnimator.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
-                clampAndUpdatePosition((Integer) animation.getAnimatedValue(), fixedY);
+                int valX = (Integer) animation.getAnimatedValue();
+                if (hostSnap) {
+                    clampAndUpdateHostMiniPosition(valX, fixedY);
+                } else {
+                    clampAndUpdatePosition(valX, fixedY);
+                }
             }
         });
+        if (hostSnap) {
+            sizeAnimator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    emitDockEventStatic("bounds", dockX, dockY, dockW, dockH);
+                }
+            });
+        }
         sizeAnimator.start();
     }
 
@@ -5012,19 +5366,24 @@ public class FloatingPipService extends Service {
         handle.setOnTouchListener(new View.OnTouchListener() {
             private float startRawX, startRawY;
             private int startWidth, startX, startY;
+            private boolean hostModeAtDown = false;
 
             @Override
             public boolean onTouch(View v, MotionEvent event) {
-                if (isDockedMode) return false;
+                if (isDockedMode && !dockInteractive) return false;
                 switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
                         cancelSizeAnimator();
                         cancelMorphAnimator();
+                        hostModeAtDown = (mountedInActivity && dockInteractive);
                         startRawX = event.getRawX();
                         startRawY = event.getRawY();
                         startWidth = currentWidthPx;
-                        startX = wmParams.x;
-                        startY = wmParams.y;
+                        startX = hostModeAtDown ? dockX : wmParams.x;
+                        startY = hostModeAtDown ? dockY : wmParams.y;
+                        if (hostModeAtDown) {
+                            isHostDragging = true;
+                        }
                         mainHandler.removeCallbacks(hideHudRunnable);
                         return true;
                     case MotionEvent.ACTION_MOVE:
@@ -5035,10 +5394,18 @@ public class FloatingPipService extends Service {
                         float delta = Math.abs(deltaX) >= Math.abs(widthFromY) ? deltaX : widthFromY;
                         int nextW = Math.round(startWidth + delta);
                         int nextX = anchorRightEdge ? (startX + startWidth - nextW) : startX;
-                        applyOverlayWidth(nextW, nextX, startY);
+                        if (hostModeAtDown) {
+                            applyHostMiniWidth(nextW, nextX, startY);
+                        } else {
+                            applyOverlayWidth(nextW, nextX, startY);
+                        }
                         return true;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        if (hostModeAtDown) {
+                            isHostDragging = false;
+                            emitDockEventStatic("bounds", dockX, dockY, dockW, dockH);
+                        }
                         scheduleHudAutoHide();
                         return true;
                     default:
@@ -5049,6 +5416,7 @@ public class FloatingPipService extends Service {
     }
 
     private void cyclePresetSizeAnimated() {
+        final boolean hostPreset = (mountedInActivity && dockInteractive);
         int[] presetsDp = new int[]{200, 270, 340};
         int curDp = Math.round(currentWidthPx / getResources().getDisplayMetrics().density);
         int nextDp = presetsDp[0];
@@ -5060,8 +5428,8 @@ public class FloatingPipService extends Service {
         }
         final int startW = currentWidthPx;
         final int endW = Math.max(dp(MIN_WIDTH_DP), Math.min(getMaxAllowedWidthPx(), dp(nextDp)));
-        final int rightEdge = wmParams.x + currentWidthPx;
-        final int fixedY = wmParams.y;
+        final int rightEdge = (hostPreset ? dockX : wmParams.x) + currentWidthPx;
+        final int fixedY = hostPreset ? dockY : wmParams.y;
 
         cancelSizeAnimator();
         sizeAnimator = ValueAnimator.ofInt(startW, endW);
@@ -5071,10 +5439,57 @@ public class FloatingPipService extends Service {
             @Override
             public void onAnimationUpdate(ValueAnimator animation) {
                 int w = (Integer) animation.getAnimatedValue();
-                applyOverlayWidth(w, rightEdge - w, fixedY);
+                if (hostPreset) {
+                    applyHostMiniWidth(w, rightEdge - w, fixedY);
+                } else {
+                    applyOverlayWidth(w, rightEdge - w, fixedY);
+                }
             }
         });
+        if (hostPreset) {
+            sizeAnimator.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    emitDockEventStatic("bounds", dockX, dockY, dockW, dockH);
+                }
+            });
+        }
         sizeAnimator.start();
+    }
+
+    private void applyHostMiniWidth(int requestedWidthPx, int requestedX, int requestedY) {
+        if (rootView == null || !mountedInActivity || !dockInteractive) return;
+        int minW = dp(MIN_WIDTH_DP);
+        int maxW = getMaxAllowedWidthPx();
+        int clampedW = Math.max(minW, Math.min(maxW, requestedWidthPx));
+        int videoH = Math.max(dp(92), Math.round(clampedW / aspectRatio));
+
+        currentWidthPx = clampedW;
+        dockW = clampedW;
+        dockH = videoH;
+        dockFullH = videoH;
+        dockOffsetY = 0;
+
+        clampAndUpdateHostMiniPosition(requestedX, requestedY);
+        updateRatioLabel();
+    }
+
+    private void clampAndUpdateHostMiniPosition(int x, int y) {
+        if (rootView == null || !mountedInActivity || !dockInteractive) return;
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        ViewGroup host = getLiveDockHost();
+        int boundW = (host != null && host.getWidth() > 0) ? host.getWidth() : dm.widthPixels;
+        int boundH = (host != null && host.getHeight() > 0) ? host.getHeight() : dm.heightPixels;
+        int w = Math.max(1, dockW > 4 ? dockW : currentWidthPx);
+        int h = Math.max(1, dockH > 4 ? dockH : Math.round(w / aspectRatio));
+        int marginX = Math.min(dp(SAFE_MARGIN_DP), Math.max(dp(4), (boundW - w) / 2));
+        int minY = getStatusBarHeightPx() + dp(4);
+        int maxX = Math.max(marginX, boundW - w - marginX);
+        int maxY = Math.max(minY, boundH - h - dp(SAFE_MARGIN_DP));
+
+        dockX = Math.max(marginX, Math.min(maxX, x));
+        dockY = Math.max(minY, Math.min(maxY, y));
+        applyHostFrame(dockX, dockY, w, h, Math.max(14, dockRadiusDp));
     }
 
     private int getMaxAllowedWidthPx() {
@@ -5900,12 +6315,14 @@ public class FloatingPipService extends Service {
                                     || errCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
                                     || errCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
                     );
+                    int maxRecoveries = (errCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                            || (lastProxyError != null && lastProxyError.contains("416"))) ? 1 : 3;
                     if (isRecoverableMidStream) {
                         long now = System.currentTimeMillis();
                         if (now - lastRecoveryAtMs > 30000L) {
                             midPlaybackRecoveryCount = 0;
                         }
-                        if (midPlaybackRecoveryCount < 3) {
+                        if (midPlaybackRecoveryCount < maxRecoveries) {
                             midPlaybackRecoveryCount++;
                             lastRecoveryAtMs = now;
                             long basePos = Math.max(0L, sLastPositionMs);

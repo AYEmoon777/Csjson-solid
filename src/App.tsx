@@ -1647,10 +1647,18 @@ export default function App() {
 
   const handleSwitchGlobalRoute = useCallback(
     (option: DrawerStreamRouteOption) => {
+      const r = option.route;
+      const nextType = inferPlaybackStreamType(r.streamUrl, r.streamType);
+      const validRouteDur =
+        typeof r.durationSeconds === 'number' &&
+        Number.isFinite(r.durationSeconds) &&
+        r.durationSeconds > 1
+          ? r.durationSeconds
+          : undefined;
+      let switchedHistoryId: string | undefined;
       setHistoryPlayerState((prev) => {
         if (!prev) return prev;
-        const r = option.route;
-        const nextType = inferPlaybackStreamType(r.streamUrl, r.streamType);
+        switchedHistoryId = prev.historyId || prev.item?.id;
         const nextSrc = buildMediaProxyUrl(r.streamUrl, prev.mediaProxyToken, option.originalIdx);
         const base = prev.baseTitle || prev.item?.title || prev.title.split(' · ')[0] || '影片';
         const resumeSec =
@@ -1665,8 +1673,24 @@ export default function App() {
               ...(r.capturedHeaders.cookie ? { cookie: r.capturedHeaders.cookie } : {}),
             }
           : prev.requestHeaders;
+        const nextItem = prev.item
+          ? {
+              ...prev.item,
+              streamUrl: r.streamUrl,
+              streamType: nextType,
+              lineName: r.serverLabel,
+              serverLabel: r.serverLabel,
+              ...(validRouteDur
+                ? {
+                    durationSeconds: validRouteDur,
+                    progressRatio: Math.min(1, Math.max(0, resumeSec / validRouteDur)),
+                  }
+                : {}),
+            }
+          : prev.item;
         return {
           ...prev,
+          item: nextItem,
           src: nextSrc,
           rawUrl: r.streamUrl,
           streamType: nextType,
@@ -1678,6 +1702,30 @@ export default function App() {
           attemptedFallback: false,
         };
       });
+      if (switchedHistoryId) {
+        setWatchHistory((prev) =>
+          prev.map((h) =>
+            h.id === switchedHistoryId
+              ? {
+                  ...h,
+                  streamUrl: r.streamUrl,
+                  streamType: nextType,
+                  lineName: r.serverLabel,
+                  serverLabel: r.serverLabel,
+                  ...(validRouteDur
+                    ? {
+                        durationSeconds: validRouteDur,
+                        progressRatio: Math.min(
+                          1,
+                          Math.max(0, h.currentTimeSeconds / validRouteDur)
+                        ),
+                      }
+                    : {}),
+                }
+              : h
+          )
+        );
+      }
       showNotice(`已切换至线路「${option.route.serverLabel}」`);
     },
     []
@@ -2798,6 +2846,13 @@ export default function App() {
                 forceFloating={isAwayOrPinnedFloat}
                 pinnedFloating={Boolean(historyPlayerState.pinnedFloating)}
                 allowDockHole={true}
+                suspendFrontFloating={Boolean(
+                  historyDrawerOpen ||
+                    proxyModalOpen ||
+                    crashLogOpen ||
+                    updateModalOpen ||
+                    restoreModalState
+                )}
                 youtubeMode={isYoutubeMode}
                 youtubeMinimized={Boolean(historyPlayerState.youtubeMinimized)}
                 youtubeTopOffset={topBarBottom}

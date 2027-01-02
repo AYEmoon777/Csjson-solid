@@ -47,12 +47,16 @@ public final class LocalMediaProxy {
     private static final int STREAM_BUFFER_SIZE = 65536;
     private static final int MAX_REQUEST_HEADER_BYTES = 32768;
     private static final long PARALLEL_MIN_BYTES = 4L * 1024L * 1024L;
-    private static final int PARALLEL_CHUNK_SIZE = 512 * 1024;
-    private static final int PARALLEL_WORKERS = 3;
+    private static final int PARALLEL_CHUNK_SIZE = 2 * 1024 * 1024;
+    private static final int PARALLEL_WORKERS = 2;
     private static final int PARALLEL_WINDOW_SLOTS = 5;
     private static final int PARALLEL_CHUNK_MAX_RETRIES = 2;
+    private static final Pattern RANGE_BYTES_PATTERN =
+            Pattern.compile("(?i)bytes\\s*=\\s*(\\d+)-(\\d*)");
     private static final Pattern CONTENT_RANGE_PATTERN =
             Pattern.compile("(?i)^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
+    private static final Pattern CONTENT_RANGE_TOTAL_PATTERN =
+            Pattern.compile("(?i)^bytes\\s+(?:\\*|\\d+-\\d+)/(\\d+)");
 
     private static final LocalMediaProxy INSTANCE = new LocalMediaProxy();
 
@@ -305,50 +309,77 @@ public final class LocalMediaProxy {
             String currentUrl = entry.url;
             String initialHost = extractHostLower(entry.url);
             int statusCode = 0;
-
-            for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
-                if (!isAllowedRemoteHttpUrl(currentUrl)) {
-                    sendSimpleError(out, 502, "Bad Gateway", "Blocked redirect target");
-                    return;
-                }
-                URL target = new URL(currentUrl);
-                conn = ProxyRouter.openConnection(target, entry.useProxy);
-                conn.setInstanceFollowRedirects(false);
-                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-                conn.setReadTimeout(READ_TIMEOUT_MS);
-                conn.setUseCaches(false);
-                conn.setRequestMethod(method);
-
-                conn.setRequestProperty("Accept", "*/*");
-                conn.setRequestProperty("Accept-Encoding", "identity");
-                if (!entry.userAgent.isEmpty()) {
-                    conn.setRequestProperty("User-Agent", entry.userAgent);
-                }
-                if (!entry.referer.isEmpty()) {
-                    conn.setRequestProperty("Referer", entry.referer);
-                }
-                if (!entry.origin.isEmpty()) {
-                    conn.setRequestProperty("Origin", entry.origin);
-                }
-                if (!entry.cookie.isEmpty() && shouldSendCookieToHost(initialHost, extractHostLower(currentUrl))) {
-                    conn.setRequestProperty("Cookie", entry.cookie);
-                }
-                if (rangeHeader != null) {
-                    conn.setRequestProperty("Range", rangeHeader);
-                }
-
-                statusCode = conn.getResponseCode();
-                if (statusCode == 301 || statusCode == 302 || statusCode == 303
-                        || statusCode == 307 || statusCode == 308) {
-                    String location = conn.getHeaderField("Location");
-                    conn.disconnect();
-                    conn = null;
-                    if (location == null || location.trim().isEmpty()) {
-                        sendSimpleError(out, 502, "Bad Gateway", "Redirect missing Location");
+            String activeRange = rangeHeader;
+            for (int boundedAttempt = 0; boundedAttempt < 2; boundedAttempt++) {
+                currentUrl = entry.url;
+                statusCode = 0;
+                for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+                    if (!isAllowedRemoteHttpUrl(currentUrl)) {
+                        sendSimpleError(out, 502, "Bad Gateway", "Blocked redirect target");
                         return;
                     }
-                    currentUrl = new URL(target, location.trim()).toString();
-                    continue;
+                    URL target = new URL(currentUrl);
+                    conn = ProxyRouter.openConnection(target, entry.useProxy);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                    conn.setReadTimeout(READ_TIMEOUT_MS);
+                    conn.setUseCaches(false);
+                    conn.setRequestMethod(method);
+
+                    conn.setRequestProperty("Accept", "*/*");
+                    conn.setRequestProperty("Accept-Encoding", "identity");
+                    if (!entry.userAgent.isEmpty()) {
+                        conn.setRequestProperty("User-Agent", entry.userAgent);
+                    }
+                    if (!entry.referer.isEmpty()) {
+                        conn.setRequestProperty("Referer", entry.referer);
+                    }
+                    if (!entry.origin.isEmpty()) {
+                        conn.setRequestProperty("Origin", entry.origin);
+                    }
+                    if (!entry.cookie.isEmpty() && shouldSendCookieToHost(initialHost, extractHostLower(currentUrl))) {
+                        conn.setRequestProperty("Cookie", entry.cookie);
+                    }
+                    if (activeRange != null) {
+                        conn.setRequestProperty("Range", activeRange);
+                    }
+
+                    statusCode = conn.getResponseCode();
+                    if (statusCode == 301 || statusCode == 302 || statusCode == 303
+                            || statusCode == 307 || statusCode == 308) {
+                        String location = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (location == null || location.trim().isEmpty()) {
+                            sendSimpleError(out, 502, "Bad Gateway", "Redirect missing Location");
+                            return;
+                        }
+                        currentUrl = new URL(target, location.trim()).toString();
+                        continue;
+                    }
+                    break;
+                }
+
+                if (conn != null && statusCode == 416 && boundedAttempt == 0 && "GET".equals(method) && activeRange != null) {
+                    Matcher rm = RANGE_BYTES_PATTERN.matcher(activeRange.trim());
+                    if (rm.find()) {
+                        try {
+                            long reqStart = Long.parseLong(rm.group(1));
+                            String reqEndStr = rm.group(2);
+                            long totalLen = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+                            boolean isOpenEndedOrMid = (reqEndStr == null || reqEndStr.isEmpty())
+                                    && (totalLen <= 0L || reqStart < totalLen);
+                            if (reqStart >= 0L && isOpenEndedOrMid) {
+                                long spanEnd = (totalLen > 0L)
+                                        ? Math.min(totalLen - 1L, reqStart + (long) PARALLEL_CHUNK_SIZE - 1L)
+                                        : (reqStart + (long) PARALLEL_CHUNK_SIZE - 1L);
+                                activeRange = "bytes=" + reqStart + "-" + spanEnd;
+                                conn.disconnect();
+                                conn = null;
+                                continue;
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
                 }
                 break;
             }
@@ -458,6 +489,7 @@ public final class LocalMediaProxy {
                     long remaining = streamEnd - streamStart + 1L;
                     if (remaining >= PARALLEL_MIN_BYTES && executor != null && !executor.isShutdown()) {
                         streamProgressiveParallel(
+                                entry.url,
                                 currentUrl,
                                 initialHost,
                                 entry,
@@ -508,6 +540,17 @@ public final class LocalMediaProxy {
         return conn.getContentLength();
     }
 
+    private static long parseContentRangeTotal(String contentRange) {
+        if (contentRange == null || contentRange.isEmpty()) return -1L;
+        Matcher m = CONTENT_RANGE_TOTAL_PATTERN.matcher(contentRange.trim());
+        if (m.find()) {
+            try {
+                return Long.parseLong(m.group(1));
+            } catch (NumberFormatException ignored) {}
+        }
+        return -1L;
+    }
+
     private static long[] resolveParallelByteSpan(
             int statusCode,
             String contentRange,
@@ -536,6 +579,7 @@ public final class LocalMediaProxy {
     }
 
     private void streamProgressiveParallel(
+            final String initialUrl,
             final String finalUrl,
             final String initialHost,
             final ProxyEntry entry,
@@ -554,6 +598,7 @@ public final class LocalMediaProxy {
         final AtomicLong writeCursorChunk = new AtomicLong(0L);
         final AtomicLong nextFetchChunk = new AtomicLong(1L);
         final AtomicReference<IOException> workerError = new AtomicReference<>(null);
+        final AtomicReference<String> activeEdgeUrlRef = new AtomicReference<>(finalUrl);
 
         final Runnable workerTask = new Runnable() {
             @Override
@@ -585,7 +630,8 @@ public final class LocalMediaProxy {
                     int expectedLen = (int) (chunkEnd - chunkStart + 1L);
                     try {
                         byte[] data = fetchRangeChunkWithRetry(
-                                finalUrl,
+                                initialUrl,
+                                activeEdgeUrlRef,
                                 initialHost,
                                 entry,
                                 chunkStart,
@@ -651,7 +697,8 @@ public final class LocalMediaProxy {
 
             if (!cancelled.get() && firstDone < firstTarget) {
                 byte[] rem = fetchRangeChunkWithRetry(
-                        finalUrl,
+                        initialUrl,
+                        activeEdgeUrlRef,
                         initialHost,
                         entry,
                         streamStart + firstDone,
@@ -707,7 +754,8 @@ public final class LocalMediaProxy {
     }
 
     private static byte[] fetchRangeChunkWithRetry(
-            String finalUrl,
+            String initialUrl,
+            AtomicReference<String> activeEdgeUrlRef,
             String initialHost,
             ProxyEntry entry,
             long startByte,
@@ -723,7 +771,10 @@ public final class LocalMediaProxy {
             HttpURLConnection chunkConn = null;
             InputStream chunkIn = null;
             try {
-                String targetUrl = finalUrl;
+                String edgeUrl = activeEdgeUrlRef.get();
+                String targetUrl = (attempt > 0 && initialUrl != null && !initialUrl.isEmpty() && !initialUrl.equals(edgeUrl))
+                        ? initialUrl
+                        : edgeUrl;
                 int code = 0;
                 for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
                     if (!isAllowedRemoteHttpUrl(targetUrl)) {
@@ -766,7 +817,18 @@ public final class LocalMediaProxy {
                     break;
                 }
                 if (chunkConn == null || code != 206) {
+                    if (chunkConn != null && (code == 416 || code == 403 || code == 410)) {
+                        long totalLen = code == 416 ? parseContentRangeTotal(chunkConn.getHeaderField("Content-Range")) : -1L;
+                        boolean canReResolve = initialUrl != null && !initialUrl.isEmpty()
+                                && (code != 416 || totalLen <= 0L || startByte < totalLen);
+                        if (canReResolve && attempt < PARALLEL_CHUNK_MAX_RETRIES) {
+                            activeEdgeUrlRef.set(initialUrl);
+                        }
+                    }
                     throw new IOException("Expected HTTP 206 for Range chunk, got " + code);
+                }
+                if (!targetUrl.isEmpty() && !targetUrl.equals(edgeUrl)) {
+                    activeEdgeUrlRef.set(targetUrl);
                 }
                 chunkIn = chunkConn.getInputStream();
                 byte[] outBuf = new byte[expectedLen];
